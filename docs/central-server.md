@@ -274,9 +274,12 @@ After the provider rewrite and session repair, this restarts the daemon and resu
 the running and usage-limited sessions with the same continuation prompt and permissions as local switching:
 no sandbox and no approval prompts (`approvalPolicy=never`, `sandbox=danger-full-access`).
 Completed sessions receive no new turn. Failed resumes are reported by session ID.
-Server-account resumes explicitly select `codexctl-central`, including when an open
-or recent rollout still records `openai`. The daemon must confirm that provider
-before codexctl starts a continuation; otherwise that session is reported as not resumed.
+Server-account resumes explicitly select `codexctl-central`. The daemon must
+confirm that provider before codexctl starts a continuation; otherwise that
+session is reported as not resumed. On Codex `>= 0.171`, `thread/resume`
+refuses to change a thread's saved `model_provider`, so an un-rewritten
+`openai` rollout is reported as not resumed until repaired with
+`codexctl session-provider rewrite` or forked onto a server account.
 If activation fails before the restart, the error warns that the daemon still runs
 the old account. Resolve the activation error, then rerun the switch with `--restart-daemon`.
 Without `--restart-daemon`, server-account selection still refuses a running daemon;
@@ -606,11 +609,20 @@ Unpinned server sessions use the active account pointer when they refresh their 
 After `codexctl use <alias>`, every unpinned running session on this machine moves to the selected
 account within 60 seconds. If that account can bill credits, all of those sessions can bill
 credits after their included usage ends; the switch still requires billing approval.
-Use `codexctl codex resume <session-id>` to resume a session from before migration.
+Codex `>= 0.171` refuses to change a thread's saved `model_provider` during
+`thread/resume`, checking the rollout's `session_meta.payload.model_provider`.
+To continue an `openai` session (for example from before migration or from the
+Codex desktop app under `app-auth`) on a server account, either:
+
+- Fork it onto a server account (keeps the original `openai` thread intact):
+  `codexctl codex fork <session-id>` or `codexctl codex --account <alias> fork <session-id>`.
+- Or, in central mode without `app-auth`, rewrite saved rollouts in place with
+  `codexctl session-provider rewrite`, then run `codexctl codex resume <session-id>`.
+
+`codexctl codex` checks the target rollout before launching `codexctl-central`
+and fails fast with the matching `fork` command when the rollout records another
+provider.
 The launcher passes `-c 'model_provider="codexctl-central"'` to Codex.
-Codex 0.160.0 otherwise restores the session's saved provider, even when the base configuration selects a server account.
-An old `openai` session can then fail compaction with HTTP 401 because migration retired its local credentials.
-For a direct launch, use `codex resume <session-id> -c 'model_provider="codexctl-central"'`.
 The account-server provider uses local compaction through its authenticated Responses connection.
 The launcher preserves the current directory, arguments, and child exit status.
 Codex and its child processes inherit a mode lease.
@@ -625,6 +637,7 @@ To pin one Codex session to a server account without switching the host account:
 ```sh
 codexctl codex --account personal "a new prompt"
 codexctl codex --account personal resume <session-id>
+codexctl codex --account personal fork <openai-session-id>
 codexctl codex --account team --allow-billing resume <session-id>
 ```
 
@@ -1487,7 +1500,9 @@ After Codex archives or unarchives a rollout, restore matches its filename and e
 Multiple matches or conflicting metadata stop restore.
 Files with no backup appear as `skipped-no-backup`.
 Keep the backups until you no longer need restore.
-After restore, old sessions need the explicit provider override from `codexctl codex resume` again.
+After restore, resuming an `openai` session under `codexctl-central` requires
+forking it (`codexctl codex fork <session-id>`) or rewriting it again; Codex
+`>= 0.171` refuses to change a thread's provider on `resume`.
 
 The OS inventory and the final per-file inspection include open files from other processes.
 Each replacement repeats the OS inspection.

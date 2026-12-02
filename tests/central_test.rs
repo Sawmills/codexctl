@@ -2610,3 +2610,48 @@ fn statusline_token_helper_populates_cache_without_exposing_credentials() {
     assert!(String::from_utf8_lossy(&line.stdout).starts_with("remote 63% wk · "));
     assert!(String::from_utf8_lossy(&line.stdout).ends_with(" · 100% 5h\n"));
 }
+
+fn write_test_rollout(home: &Path, session_id: &str, provider: &str) {
+    let dir = home.join(".codex/sessions/2026/11/26");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rollout = dir.join(format!("rollout-2026-11-26T12-09-44-{session_id}.jsonl"));
+    let meta = serde_json::json!({
+        "timestamp": "2026-11-26T20:10:09.140Z",
+        "type": "session_meta",
+        "payload": {
+            "id": session_id,
+            "model_provider": provider,
+        },
+    });
+    std::fs::write(rollout, format!("{meta}\n")).unwrap();
+}
+
+#[test]
+fn central_mode_resume_of_openai_rollout_fails_fast_with_fork_and_rewrite_hints() {
+    let client = NativeClient::start();
+    client.connect();
+    assert!(client.select().status.success());
+    let sid = "01a2197a-727c-7122-af0d-73c2af26b346";
+    write_test_rollout(&client.home, sid, "openai");
+
+    let output = client.launch_command(&["resume", sid]).output().unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "codex must not be spawned on incompatible resume provider"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("codexctl codex fork {sid}")),
+        "expected fork suggestion in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("session-provider rewrite"),
+        "expected session-provider rewrite hint when central mode is active: {stderr}"
+    );
+    assert!(
+        !stderr.contains("automatic account selection unavailable"),
+        "must fail fast instead of falling back: {stderr}"
+    );
+}

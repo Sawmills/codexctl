@@ -16516,3 +16516,183 @@ fn app_auth_disable_keeps_a_server_login_backup_unless_asked_and_restores_a_fore
         own_login
     );
 }
+
+fn write_managed_rollout(home: &std::path::Path, session_id: &str, provider: &str) {
+    let dir = home.join(".codex/sessions/2026/11/26");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rollout = dir.join(format!("rollout-2026-11-26T12-09-44-{session_id}.jsonl"));
+    let meta = json!({
+        "timestamp": "2026-11-26T20:10:09.140Z",
+        "type": "session_meta",
+        "payload": {
+            "id": session_id,
+            "model_provider": provider,
+        },
+    });
+    std::fs::write(rollout, format!("{meta}\n")).unwrap();
+}
+
+fn run_managed_codex_stub(home: &std::path::Path, args: &[&str]) -> std::process::Output {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let codex = bin.join("codex");
+    std::fs::write(&codex, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 23\n").unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_codexctl"))
+        .arg("codex")
+        .args(args)
+        .current_dir(home)
+        .env("HOME", home)
+        .env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(bin)
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+            )
+            .unwrap(),
+        )
+        .env("CODEXCTL_ALLOW_INSECURE_LOOPBACK", "1")
+        .env_remove("CODEX_HOME")
+        .env_remove("CODEXCTL_PINNED_ALIAS")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn pinned_account_resume_of_openai_rollout_fails_fast_with_fork_command() {
+    let server = Server::start();
+    server.import(&server.amir, "lane", "lane-login", "lane-seat");
+    let home = server.connected_home();
+    let sid = "01a2197a-727c-7122-af0d-73c2af26b346";
+    write_managed_rollout(home.path(), sid, "openai");
+
+    let output = run_managed_codex_stub(home.path(), &["--account", "lane", "resume", sid]);
+
+    assert!(!output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "codex must not be spawned on incompatible resume provider"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("codexctl codex --account lane fork {sid}")),
+        "expected fork suggestion in stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("session-provider rewrite"),
+        "should not suggest session-provider rewrite when central mode is inactive: {stderr}"
+    );
+}
+
+#[test]
+fn pinned_account_fork_of_openai_rollout_launches_codex() {
+    let server = Server::start();
+    server.import(&server.amir, "lane", "lane-login", "lane-seat");
+    let home = server.connected_home();
+    let sid = "01a2197a-727c-7122-af0d-73c2af26b346";
+    write_managed_rollout(home.path(), sid, "openai");
+
+    let output = run_managed_codex_stub(
+        home.path(),
+        &["--account", "lane", "--allow-billing", "fork", sid],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(23),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("model_provider=\"codexctl-central\""));
+    assert!(stdout.contains(&format!("fork\n{sid}\n")));
+}
+
+#[test]
+fn pinned_account_resume_of_central_rollout_launches_codex() {
+    let server = Server::start();
+    server.import(&server.amir, "lane", "lane-login", "lane-seat");
+    let home = server.connected_home();
+    let sid = "01a2197a-727c-7122-af0d-73c2af26b346";
+    write_managed_rollout(home.path(), sid, "codexctl-central");
+
+    let output = run_managed_codex_stub(
+        home.path(),
+        &["--account", "lane", "--allow-billing", "resume", sid],
+    );
+
+    assert_eq!(
+        output.status.code(),
+        Some(23),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(&format!("resume\n{sid}\n")));
+}
+
+#[test]
+fn pinned_account_exec_resume_of_openai_rollout_suggests_exec_fork() {
+    let server = Server::start();
+    server.import(&server.amir, "lane", "lane-login", "lane-seat");
+    let home = server.connected_home();
+    let sid = "01a2197a-727c-7122-af0d-73c2af26b346";
+    write_managed_rollout(home.path(), sid, "openai");
+
+    let output = run_managed_codex_stub(
+        home.path(),
+        &[
+            "--account",
+            "lane",
+            "--allow-billing",
+            "exec",
+            "resume",
+            sid,
+            "hi",
+        ],
+    );
+
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "codexctl codex --account lane --allow-billing exec fork {sid}"
+        )),
+        "expected exec fork suggestion in stderr: {stderr}"
+    );
+}
+
+#[test]
+fn central_automatic_resume_of_openai_rollout_fails_fast_without_fallback() {
+    let server = Server::start();
+    server.import(&server.amir, "lane", "lane-login", "lane-seat");
+    let home = server.connected_home();
+    assert!(
+        server
+            .cli(home.path(), &["use", "lane", "--allow-billing"])
+            .status
+            .success()
+    );
+    let sid = "01a2197a-727c-7122-af0d-73c2af26b346";
+    write_managed_rollout(home.path(), sid, "openai");
+
+    let output = run_managed_codex_stub(home.path(), &["resume", sid]);
+
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!("codexctl codex fork {sid}")),
+        "expected fork suggestion in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("session-provider rewrite"),
+        "expected session-provider rewrite hint in stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("automatic account selection unavailable"),
+        "must fail fast before automatic selection: {stderr}"
+    );
+}
