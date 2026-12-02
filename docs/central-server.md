@@ -620,8 +620,9 @@ Codex desktop app under `app-auth`) on a server account, either:
 - Or, in central mode without `app-auth`, rewrite saved rollouts in place with
   `codexctl session-provider rewrite`, then run `codexctl codex resume <session-id>`.
 
-`codexctl codex` checks the target rollout before launching `codexctl-central`
-and fails fast with the matching `fork` command when the rollout records another
+`codexctl codex` checks the target rollout when an explicit UUID session ID is
+passed to `resume` on Codex `>= 0.171` before launching `codexctl-central` and
+fails fast with the matching `fork` command when the rollout records another
 provider.
 The launcher passes `-c 'model_provider="codexctl-central"'` to Codex.
 The account-server provider uses local compaction through its authenticated Responses connection.

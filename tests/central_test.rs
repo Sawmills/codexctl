@@ -2681,5 +2681,7 @@ fn central_mode_resume_of_openai_rollout_allows_pre_0_171_codex() {
         "pre-0.171 codex must keep explicit model_provider override: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("resume\n{sid}\n")));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("model_provider=\"codexctl-central\""));
+    assert!(stdout.contains(&format!("resume\n{sid}\n")));
 }

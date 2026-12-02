@@ -56,7 +56,7 @@ pub fn parse_session_invocation(args: &[String]) -> Option<SessionInvocation> {
 
     index += 1;
     let mut has_last = false;
-    let mut session_id = None;
+    let mut first_positional: Option<String> = None;
     let mut after_terminator = false;
 
     while let Some(arg) = args.get(index) {
@@ -89,19 +89,17 @@ pub fn parse_session_invocation(args: &[String]) -> Option<SessionInvocation> {
             }
         }
 
-        if session_id.is_none() && !has_last {
-            session_id = is_session_id(arg).then(|| arg.clone());
-            // Only the first positional argument is the session target;
-            // later positionals are the prompt.
-            if session_id.is_some() {
-                break;
-            }
-            // A non-UUID first positional (e.g. a thread name) consumes the
-            // session slot so a UUID in the prompt is not misread as the target.
-            break;
+        if first_positional.is_none() {
+            first_positional = Some(arg.clone());
         }
         index += 1;
     }
+
+    let session_id = if has_last {
+        None
+    } else {
+        first_positional.filter(|arg| is_session_id(arg))
+    };
 
     Some(SessionInvocation {
         command,

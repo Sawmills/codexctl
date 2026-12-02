@@ -76,9 +76,9 @@ Download archives with SHA-256 checksums for macOS (`arm64`, `x86_64`) and Linux
 Homebrew installs completions automatically. For manual installs:
 
 ```sh
-codexctl completions zsh  > "${fpath[1]}/_codexctl"
-codexctl completions bash > ~/.local/share/bash-completion/completions/codexctl
-codexctl completions fish > ~/.config/fish/completions/codexctl.fish
+mkdir -p "${fpath[1]}" && codexctl completions zsh  > "${fpath[1]}/_codexctl"
+mkdir -p ~/.local/share/bash-completion/completions && codexctl completions bash > ~/.local/share/bash-completion/completions/codexctl
+mkdir -p ~/.config/fish/completions && codexctl completions fish > ~/.config/fish/completions/codexctl.fish
 ```
 
 ---
@@ -163,7 +163,7 @@ codexctl reset work             # Alias for redeeming the soonest-expiring reset
 codexctl resets --claim         # Claim resets about to lapse on exhausted accounts
 ```
 
-Banked resets are only redeemed when an account has an exhausted window, always spending the qualifying reset closest to expiry. Explicit account selection (`use`, `switch`, `--account`) never redeems a reset. See [Banked Resets](docs/resets.md).
+Banked resets are only redeemed when an account has an exhausted window, spending the qualifying reset closest to expiry by default (or a specific credit when `--credit` is passed). Explicit account selection (`use`, `switch`, `--account`) never redeems a reset. See [Banked Resets](docs/resets.md).
 
 ### Lend Server Accounts to Teammates
 
