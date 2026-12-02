@@ -985,7 +985,7 @@ impl NativeClient {
         let codex = bin.join("codex");
         std::fs::write(
             &codex,
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\"\nexit 23\n",
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.173.0'; exit 0; fi\nprintf '%s\\n' \"$PWD\" \"$@\"\nexit 23\n",
         )
         .unwrap();
         std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2654,4 +2654,32 @@ fn central_mode_resume_of_openai_rollout_fails_fast_with_fork_and_rewrite_hints(
         !stderr.contains("automatic account selection unavailable"),
         "must fail fast instead of falling back: {stderr}"
     );
+}
+
+#[test]
+fn central_mode_resume_of_openai_rollout_allows_pre_0_171_codex() {
+    use std::os::unix::fs::PermissionsExt;
+    let client = NativeClient::start();
+    client.connect();
+    assert!(client.select().status.success());
+    let sid = "01a2197a-727c-7122-af0d-73c2af26b346";
+    write_test_rollout(&client.home, sid, "openai");
+
+    let mut command = client.launch_command(&["resume", sid]);
+    let codex = client.home.join("bin/codex");
+    std::fs::write(
+        &codex,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.160.0'; exit 0; fi\nprintf '%s\\n' \"$PWD\" \"$@\"\nexit 23\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let output = command.output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(23),
+        "pre-0.171 codex must keep explicit model_provider override: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("resume\n{sid}\n")));
 }

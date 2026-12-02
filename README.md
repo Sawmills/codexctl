@@ -40,14 +40,14 @@ flowchart LR
 
 Choose the mode that fits your setup — both work with the same CLI.
 
-| Capability                   | Account Server (Team / Multi-machine)                                          | Local Profiles (Single machine)                                   |
-| ---------------------------- | ------------------------------------------------------------------------------ | ----------------------------------------------------------------- |
-| Credential storage           | Encrypted server vault; refresh tokens stay off laptops                        | Local `~/.codexctl/profiles/` store                               |
-| Authentication               | Company SSO (`codexctl connect`)                                               | Direct browser/device login (`codexctl login --local`)            |
-| Switching accounts           | `codexctl use` updates the active pointer; running sessions refresh within 60s | Offline `~/.codex/auth.json` swap (no network call)               |
-| Per-session isolation        | `codexctl codex --account <alias>` (private connection)                        | `codexctl exec --account <alias> -- <cmd>` (isolated `exec-home`) |
-| Desktop app ChatGPT features | `codexctl app-auth enable --account <alias>`                                   | Built-in `openai` provider                                        |
-| Teammate lending & web UI    | `codexctl loans` and browser dashboard                                         | —                                                                 |
+| Capability                   | Account Server (Team / Multi-machine)                                                   | Local Profiles (Single machine)                                   |
+| ---------------------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
+| Credential storage           | Encrypted server vault; refresh tokens stay off laptops                                 | Local `~/.codexctl/profiles/` store                               |
+| Authentication               | Company SSO (`codexctl connect`)                                                        | Direct browser/device login (`codexctl login --local`)            |
+| Switching accounts           | `codexctl use` updates the active pointer; unpinned running sessions refresh within 60s | Offline `~/.codex/auth.json` swap (no network call)               |
+| Per-session isolation        | `codexctl codex --account <alias>` (private connection)                                 | `codexctl exec --account <alias> -- <cmd>` (isolated `exec-home`) |
+| Desktop app ChatGPT features | `codexctl app-auth enable --account <alias>`                                            | Built-in `openai` provider                                        |
+| Teammate lending & web UI    | `codexctl loans` and browser dashboard                                                  | —                                                                 |
 
 ---
 
@@ -69,7 +69,7 @@ cargo install --git https://github.com/Sawmills/codexctl --locked
 
 ### Prebuilt Binaries
 
-Download signed-checksum archives for macOS (`arm64`, `x86_64`) and Linux (`arm64`, `x86_64`) from the [latest GitHub Release](https://github.com/Sawmills/codexctl/releases/latest).
+Download archives with SHA-256 checksums for macOS (`arm64`, `x86_64`) and Linux (`arm64`, `x86_64`) from the [latest GitHub Release](https://github.com/Sawmills/codexctl/releases/latest).
 
 ### Shell Completions
 
@@ -132,6 +132,8 @@ The `codexctl-central` provider keeps refresh tokens off disk, which hides ChatG
 
 ```sh
 codexctl app-auth enable --account work --allow-billing
+# If your Codex version is newer than the tested allowlist, add --allow-codex-version:
+codexctl app-auth enable --account work --allow-billing --allow-codex-version
 codexctl app-auth status
 codexctl app-auth disable
 ```
@@ -177,13 +179,13 @@ Borrowed accounts automatically back off so the lender's lanes come first.
 ### Local Profiles, Pinned Commands, and State Maintenance
 
 ```sh
-codexctl login --local work                # Save a local profile (even when connected to a server)
-codexctl switch                            # Interactive fuzzy account picker
-codexctl exec --account work -- codex      # Run one command with a pinned ~/.codexctl/exec-homes/work
-codexctl state cap                         # Dry-run report of local ~/.codex SQLite/rollout size
+codexctl login --local work                     # Save a local profile (even when connected to a server)
+codexctl switch                                 # Interactive fuzzy account picker
+codexctl exec --account work -- codex           # Run one command with a pinned ~/.codexctl/exec-homes/work
+codexctl state cap --max-bytes 21474836480      # Dry-run report of local ~/.codex SQLite/rollout size
 ```
 
-`codexctl state cap --apply` compresses cold rollouts safely and indexes them so `codexctl codex resume` and `codexctl codex fork` restore them automatically before launching Codex. See [Local Profiles](docs/local-profiles.md) and [Cap Local Codex State](docs/launching.md#cap-local-codex-state).
+`codexctl state cap --max-bytes 21474836480 --apply` compresses cold rollouts safely and indexes them so `codexctl codex resume` and `codexctl codex fork` restore them automatically before launching Codex. See [Local Profiles](docs/local-profiles.md) and [Cap Local Codex State](docs/launching.md#cap-local-codex-state).
 
 ---
 

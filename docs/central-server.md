@@ -278,8 +278,9 @@ Server-account resumes explicitly select `codexctl-central`. The daemon must
 confirm that provider before codexctl starts a continuation; otherwise that
 session is reported as not resumed. On Codex `>= 0.171`, `thread/resume`
 refuses to change a thread's saved `model_provider`, so an un-rewritten
-`openai` rollout is reported as not resumed until repaired with
-`codexctl session-provider rewrite` or forked onto a server account.
+`openai` rollout is reported as not resumed until repaired in place with
+`codexctl session-provider rewrite` (or continued manually on a new thread ID
+with `codexctl codex fork <session-id>`).
 If activation fails before the restart, the error warns that the daemon still runs
 the old account. Resolve the activation error, then rerun the switch with `--restart-daemon`.
 Without `--restart-daemon`, server-account selection still refuses a running daemon;

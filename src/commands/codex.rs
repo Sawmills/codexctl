@@ -884,34 +884,9 @@ pub(crate) fn restore_before_codex_resume(root: &Path, args: &[String]) -> Resul
 }
 
 pub(crate) fn session_id_from_codex_args(args: &[String]) -> Option<String> {
-    let mut index = resume_command_index(args)? + 1;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg == "--" {
-            index += 1;
-            continue;
-        }
-        if arg.starts_with("--") {
-            if !arg.contains('=') && long_option_takes_value(arg) {
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        if arg.starts_with('-') {
-            if short_option_takes_value(arg) {
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-
-        return is_session_id(arg).then(|| arg.clone());
-    }
-
-    None
+    parse_session_invocation(args)
+        .filter(|invocation| invocation.command == SessionCommand::Resume)
+        .and_then(|invocation| invocation.session_id)
 }
 
 fn resume_command_index(args: &[String]) -> Option<usize> {

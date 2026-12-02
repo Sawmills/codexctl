@@ -16537,7 +16537,11 @@ fn run_managed_codex_stub(home: &std::path::Path, args: &[&str]) -> std::process
     let bin = home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let codex = bin.join("codex");
-    std::fs::write(&codex, "#!/bin/sh\nprintf '%s\\n' \"$@\"\nexit 23\n").unwrap();
+    std::fs::write(
+        &codex,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'codex-cli 0.173.0'; exit 0; fi\nprintf '%s\\n' \"$@\"\nexit 23\n",
+    )
+    .unwrap();
     std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
     Command::new(env!("CARGO_BIN_EXE_codexctl"))
         .arg("codex")
