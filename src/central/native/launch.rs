@@ -368,7 +368,7 @@ impl PinnedLaunch {
 
 /// Prepare an included-only private launch without changing the host pointer.
 pub fn prepare_included_codex(alias: &str) -> Result<PinnedLaunch> {
-    prepare_pinned_codex(alias, false, true)
+    prepare_pinned_codex(alias, false, true, None)
 }
 
 /// The catalog account an alias names and a token connection for it.
@@ -417,6 +417,7 @@ fn prepare_pinned_codex(
     alias: &str,
     allow_billing: bool,
     included_only: bool,
+    resume_args: Option<&[String]>,
 ) -> Result<PinnedLaunch> {
     let mut selection = crate::outcomes::SelectionReceipt::default();
     let included_only = included_only || super::super::service_account::enabled()?;
@@ -426,7 +427,8 @@ fn prepare_pinned_codex(
     {
         bail!("server account launch refuses an inherited or pinned Codex home");
     }
-    let doc = document(&codex_home()?)?;
+    let home = codex_home()?;
+    let doc = document(&home)?;
     if let Some(selected) = doc.get("profile").and_then(Item::as_str)
         && doc
             .get("profiles")
@@ -445,6 +447,17 @@ fn prepare_pinned_codex(
     let catalog = super::super::remote::catalog()?
         .context("server account launch requires a connected account server")?;
     let (account, mut connection) = catalog_connection(&catalog, alias, true)?;
+    if let Some(args) = resume_args {
+        let active = doc.get("model_provider").and_then(Item::as_str) == Some(PROVIDER)
+            && directory.join(".native-active.json").try_exists()?;
+        super::super::sessions::require_central_resume_compatible(
+            &home,
+            args,
+            Some(&account.alias),
+            allow_billing,
+            active,
+        )?;
+    }
     let token = fetch(&connection, false)?;
     validate_token_account(&token.access_token, &connection.account_id)?;
     let exhausted = is_exhausted(&token);
@@ -613,7 +626,7 @@ fn prepare_pinned_codex(
 /// Does not activate a provider, change the host pointer, or redeem resets.
 pub fn run_pinned_codex(alias: &str, args: &[String], allow_billing: bool) -> Result<i32> {
     let args = pinned_arguments(args)?;
-    let launch = prepare_pinned_codex(alias, allow_billing, false)?;
+    let launch = prepare_pinned_codex(alias, allow_billing, false, Some(&args))?;
     let mut command = launch.child_command()?;
     command.args(args);
     let signal = launch.received_signal();

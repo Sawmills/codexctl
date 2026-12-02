@@ -19,6 +19,10 @@ use crate::commands::resets;
 use crate::commands::use_profile;
 use crate::config::{self, Paths};
 use crate::profile;
+use codexctl::codex_args::{
+    SessionCommand, is_session_id, long_option_takes_value, parse_session_invocation,
+    short_option_takes_value,
+};
 use codexctl::state_cap;
 
 const SPEND_CAP_MESSAGE: &str = "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue.";
@@ -63,6 +67,12 @@ pub fn run(
             && codexctl::central::remote::connection()?.is_some())
     {
         codexctl::central::native::pinned_arguments(args)?;
+        codexctl::central::native::require_central_resume_compatible(
+            &paths.codex_home(),
+            args,
+            None,
+            false,
+        )?;
         match codexctl::central::remote::select_codex_account_for_model(args)
             .and_then(|alias| codexctl::central::native::prepare_included_codex(&alias))
         {
@@ -851,50 +861,32 @@ fn short_option_is_preserved_flag(_arg: &str) -> bool {
 }
 
 pub(crate) fn restore_before_codex_resume(root: &Path, args: &[String]) -> Result<()> {
-    if resume_args_shape(args).is_some_and(|shape| shape.has_last) {
+    let Some(invocation) = parse_session_invocation(args) else {
+        return Ok(());
+    };
+    let action = match invocation.command {
+        SessionCommand::Resume => "resume",
+        SessionCommand::Fork => "fork",
+    };
+    if invocation.has_last {
         let restored = state_cap::restore_indexed_rollouts_before_last(root)?;
         if restored > 0 {
             eprintln!(
                 "codexctl: restored {restored} archived sessions before native --last selection"
             );
         }
-    } else if let Some(session_id) = session_id_from_codex_args(args)
-        && state_cap::restore_indexed_rollout(root, &session_id)?
+    } else if let Some(session_id) = invocation.session_id.as_deref()
+        && state_cap::restore_indexed_rollout(root, session_id)?
     {
-        eprintln!("codexctl: restored archived session {session_id} before resume");
+        eprintln!("codexctl: restored archived session {session_id} before {action}");
     }
     Ok(())
 }
 
 pub(crate) fn session_id_from_codex_args(args: &[String]) -> Option<String> {
-    let mut index = resume_command_index(args)? + 1;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg == "--" {
-            index += 1;
-            continue;
-        }
-        if arg.starts_with("--") {
-            if !arg.contains('=') && long_option_takes_value(arg) {
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-        if arg.starts_with('-') {
-            if short_option_takes_value(arg) {
-                index += 2;
-            } else {
-                index += 1;
-            }
-            continue;
-        }
-
-        return is_session_id(arg).then(|| arg.clone());
-    }
-
-    None
+    parse_session_invocation(args)
+        .filter(|invocation| invocation.command == SessionCommand::Resume)
+        .and_then(|invocation| invocation.session_id)
 }
 
 fn resume_command_index(args: &[String]) -> Option<usize> {
@@ -986,39 +978,6 @@ fn resume_args_shape(args: &[String]) -> Option<ResumeArgsShape> {
         has_last,
         positionals,
     })
-}
-
-fn long_option_takes_value(arg: &str) -> bool {
-    matches!(
-        arg,
-        "--config"
-            | "--remote"
-            | "--remote-auth-token-env"
-            | "--image"
-            | "--model"
-            | "--local-provider"
-            | "--profile"
-            | "--sandbox"
-            | "--cd"
-            | "--add-dir"
-            | "--ask-for-approval"
-            | "--enable"
-            | "--disable"
-    )
-}
-
-fn short_option_takes_value(arg: &str) -> bool {
-    matches!(arg, "-c" | "-i" | "-m" | "-p" | "-s" | "-C" | "-a")
-}
-
-fn is_session_id(candidate: &str) -> bool {
-    let bytes = candidate.as_bytes();
-    bytes.len() == 36
-        && [8, 13, 18, 23].iter().all(|i| bytes[*i] == b'-')
-        && bytes
-            .iter()
-            .enumerate()
-            .all(|(i, b)| [8, 13, 18, 23].contains(&i) || b.is_ascii_hexdigit())
 }
 
 struct CodexctlProfileSwitcher {
@@ -2709,6 +2668,70 @@ mod tests {
             session_id_from_codex_args(&args).as_deref(),
             Some(SESSION_ID)
         );
+    }
+
+    #[test]
+    fn restore_before_codex_resume_restores_archived_session_for_fork_and_exec_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let sessions = root.join("sessions/2026/10/19");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let rollout = sessions.join(format!("rollout-2026-10-19T12-00-00-{SESSION_ID}.jsonl"));
+        let content = format!(
+            "{{\"timestamp\":\"2026-10-19T12:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{SESSION_ID}\",\"model_provider\":\"openai\"}}}}\n{}\n",
+            "x".repeat(4096)
+        );
+        std::fs::write(&rollout, &content).unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
+        std::fs::File::open(&rollout)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old_time))
+            .unwrap();
+
+        let cap = state_cap::run(&state_cap::StateCapConfig {
+            root: root.to_path_buf(),
+            max_bytes: 1,
+            older_than: std::time::Duration::from_secs(86_400),
+            min_free_bytes: 0,
+            reserve_bytes: 0,
+            apply: true,
+        })
+        .unwrap();
+        assert!(cap.reclaimed_bytes > 0);
+        assert!(!rollout.exists());
+
+        restore_before_codex_resume(root, &["fork".to_string(), SESSION_ID.to_string()]).unwrap();
+        assert_eq!(std::fs::read_to_string(&rollout).unwrap(), content);
+
+        // Re-cap and confirm `exec fork` restores too.
+        std::fs::File::open(&rollout)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old_time))
+            .unwrap();
+        let cap2 = state_cap::run(&state_cap::StateCapConfig {
+            root: root.to_path_buf(),
+            max_bytes: 1,
+            older_than: std::time::Duration::from_secs(86_400),
+            min_free_bytes: 0,
+            reserve_bytes: 0,
+            apply: true,
+        })
+        .unwrap();
+        assert!(cap2.reclaimed_bytes > 0);
+        assert!(!rollout.exists());
+
+        restore_before_codex_resume(
+            root,
+            &[
+                "exec".to_string(),
+                "fork".to_string(),
+                "--ephemeral".to_string(),
+                SESSION_ID.to_string(),
+                "hi".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&rollout).unwrap(), content);
     }
 
     #[test]

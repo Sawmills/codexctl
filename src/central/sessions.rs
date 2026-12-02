@@ -99,6 +99,168 @@ pub(super) fn run(home: &Path, action: SessionProviderAction) -> Result<()> {
     result
 }
 
+/// Codex >= 0.171 refuses to change a thread's `model_provider` during
+/// `thread/resume` (checking the rollout's `session_meta.payload.model_provider`).
+/// Fail fast with an actionable `fork` (and, where applicable, `session-provider
+/// rewrite`) suggestion before fetching tokens, prompting for billing, or
+/// spawning Codex, while preserving the explicit override on Codex < 0.171.
+pub(super) fn require_central_resume_compatible(
+    home: &Path,
+    args: &[String],
+    pinned_alias: Option<&str>,
+    allow_billing: bool,
+    central_active: bool,
+) -> Result<()> {
+    let Some(invocation) = crate::codex_args::parse_session_invocation(args) else {
+        return Ok(());
+    };
+    if invocation.command != crate::codex_args::SessionCommand::Resume {
+        return Ok(());
+    }
+    let Some(session_id) = invocation.session_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(provider) = rollout_model_provider(home, session_id)? else {
+        return Ok(());
+    };
+    if provider == PROVIDER {
+        return Ok(());
+    }
+    if !codex_forbids_provider_change_on_resume() {
+        return Ok(());
+    }
+
+    let fork_subcommand = if invocation.is_exec {
+        "exec fork"
+    } else {
+        "fork"
+    };
+    let billing_flag = if allow_billing {
+        "--allow-billing "
+    } else {
+        ""
+    };
+    let fork_command = match pinned_alias {
+        Some(alias) => {
+            format!("codexctl codex --account {alias} {billing_flag}{fork_subcommand} {session_id}")
+        }
+        None => format!("codexctl codex {fork_subcommand} {session_id}"),
+    };
+    let rewrite_hint = if provider == "openai" && central_active {
+        " (or rewrite saved sessions in place with `codexctl session-provider rewrite`)"
+    } else {
+        ""
+    };
+    match pinned_alias {
+        Some(alias) => bail!(
+            "session {session_id} uses model provider `{provider}`, which Codex cannot switch to `{PROVIDER}` on resume; fork it onto {alias} instead: {fork_command}{rewrite_hint}"
+        ),
+        None => bail!(
+            "session {session_id} uses model provider `{provider}`, which Codex cannot switch to `{PROVIDER}` on resume; fork it instead: {fork_command}{rewrite_hint}"
+        ),
+    }
+}
+
+fn codex_forbids_provider_change_on_resume() -> bool {
+    let Ok(output) = Command::new("codex").arg("--version").output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_codex_semver(&text).is_some_and(|version| version >= (0, 171, 0))
+}
+
+fn parse_codex_semver(version_output: &str) -> Option<(u64, u64, u64)> {
+    let token = version_output.trim().rsplit(' ').next()?;
+    let core = token.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn rollout_model_provider(home: &Path, session_id: &str) -> Result<Option<String>> {
+    let Some(path) = find_rollout_for_session(home, session_id) else {
+        return Ok(None);
+    };
+    let (line, _) = header(
+        regular(&path)
+            .with_context(|| format!("failed to open rollout for session {session_id}"))?,
+    )
+    .with_context(|| format!("failed to read rollout metadata for session {session_id}"))?;
+    session_meta_provider(&line)
+        .with_context(|| format!("failed to parse rollout metadata for session {session_id}"))
+}
+
+fn session_meta_provider(line: &[u8]) -> Result<Option<String>> {
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let record: Record<'_> = serde_json::from_slice(line).context("invalid rollout metadata")?;
+    if record.kind.as_deref() != Some("session_meta") {
+        return Ok(None);
+    }
+    let Some(payload) = record.payload else {
+        return Ok(None);
+    };
+    let payload: Payload<'_> = serde_json::from_str(payload.get())?;
+    let Some(provider) = payload.model_provider else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_str::<String>(provider.get())?))
+}
+
+fn filename_matches_session(name: &str, exact: &str, suffix: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.eq_ignore_ascii_case(exact.as_bytes())
+        || (bytes.len() >= suffix.len()
+            && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes()))
+}
+
+fn find_rollout_for_session(home: &Path, session_id: &str) -> Option<PathBuf> {
+    let suffix = format!("-{session_id}.jsonl");
+    let exact = format!("{session_id}.jsonl");
+    for directory in ["sessions", "archived_sessions"] {
+        let root = home.join(directory);
+        let Ok(root_meta) = fs::metadata(&root) else {
+            continue;
+        };
+        if !root_meta.is_dir() {
+            continue;
+        }
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(entry_meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if entry_meta.file_type().is_symlink() {
+                    continue;
+                }
+                if entry_meta.is_dir() {
+                    stack.push(path);
+                } else if entry_meta.is_file()
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && filename_matches_session(name, &exact, &suffix)
+                {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
 // Local deactivation removes the central provider. Require explicit restoration
 // first, including rollouts that restore skipped because they are open or recent.
 pub(super) fn require_restored(home: &Path) -> Result<()> {
@@ -686,6 +848,47 @@ fn restore_backup(
         }
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod resume_preflight_tests {
+    use super::{filename_matches_session, find_rollout_for_session, parse_codex_semver};
+    use std::fs;
+
+    #[test]
+    fn parses_codex_semver_and_gates_at_0_171() {
+        assert_eq!(parse_codex_semver("codex-cli 0.160.0\n"), Some((0, 160, 0)));
+        assert_eq!(
+            parse_codex_semver("codex-cli 0.171.0-alpha.13.2\n"),
+            Some((0, 171, 0))
+        );
+        assert_eq!(parse_codex_semver("codex-cli 0.173.0"), Some((0, 173, 0)));
+        assert_eq!(parse_codex_semver("codex-cli 1.0.0"), Some((1, 0, 0)));
+        assert_eq!(parse_codex_semver("not a version"), None);
+    }
+
+    #[test]
+    fn multibyte_utf8_filenames_never_panic_during_rollout_scan() {
+        let sid = "01a2197a-727c-7122-af0d-73c2af26b346";
+        let suffix = format!("-{sid}.jsonl");
+        let exact = format!("{sid}.jsonl");
+        // Byte length exceeds suffix.len() and byte cut falls mid-codepoint.
+        let non_ascii = format!("{}.jsonl", "日".repeat(20));
+        assert!(!filename_matches_session(&non_ascii, &exact, &suffix));
+        assert!(filename_matches_session(
+            &format!("rollout-2026-11-26-{sid}.jsonl"),
+            &exact,
+            &suffix
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("sessions/2026/11/26");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(sessions.join(&non_ascii), "{}\n").unwrap();
+        let target = sessions.join(format!("rollout-2026-11-26-{sid}.jsonl"));
+        fs::write(&target, "{}\n").unwrap();
+        assert_eq!(find_rollout_for_session(dir.path(), sid), Some(target));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

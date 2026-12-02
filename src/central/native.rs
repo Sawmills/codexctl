@@ -689,7 +689,26 @@ pub fn central_active() -> Result<bool> {
         == Some(PROVIDER))
 }
 
-/// Launch the active server account without restoring a resumed thread's old provider.
+/// Reject resuming a saved session whose rollout records another provider
+/// before launching `codexctl-central`, since Codex >= 0.171 refuses to change
+/// `model_provider` on `thread/resume`.
+pub fn require_central_resume_compatible(
+    home: &Path,
+    args: &[String],
+    pinned_alias: Option<&str>,
+    allow_billing: bool,
+) -> Result<()> {
+    let active = central_active()?;
+    super::sessions::require_central_resume_compatible(
+        home,
+        args,
+        pinned_alias,
+        allow_billing,
+        active,
+    )
+}
+
+/// Launch the active server account with `codexctl-central`.
 /// Local account launches remain the caller's responsibility.
 pub fn run_codex(args: &[String]) -> Result<Option<i32>> {
     use std::os::unix::process::ExitStatusExt;
@@ -700,7 +719,7 @@ pub fn run_codex(args: &[String]) -> Result<Option<i32>> {
         return Ok(None);
     }
     let lease = vault::mode_lock(&directory, vault::LockMode::Shared)?;
-    {
+    let home = {
         let _lock = native_lock(&directory)?;
         if !marker.try_exists()? {
             return Ok(None);
@@ -722,13 +741,16 @@ pub fn run_codex(args: &[String]) -> Result<Option<i32>> {
         if activation.home != home {
             bail!("remote provider is active in another Codex home");
         }
-    }
-    // Codex 0.160 restores the saved provider unless the launch explicitly overrides it.
-    // Keep this before user arguments so a prompt after `--` remains a prompt.
+        home
+    };
+    let args = pinned_arguments(args)?;
+    super::sessions::require_central_resume_compatible(&home, &args, None, false, true)?;
+    // Explicitly pass the central provider before user arguments so a prompt
+    // after `--` remains a prompt.
     let mut command = std::process::Command::new("codex");
     command
         .args(["-c", "model_provider=\"codexctl-central\""])
-        .args(pinned_arguments(args)?);
+        .args(args);
     let status = run_child_with_lease(&lease, &mut command)?;
     Ok(Some(
         status
