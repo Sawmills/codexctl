@@ -64,18 +64,7 @@ _codexctl_profiles() {
             "'::alias -- Profile alias to redeem for (defaults to the active account):_default'",
             "'::alias -- Profile alias to redeem for (defaults to the active account):_codexctl_profiles'",
         );
-        script = script.replace(
-            "'--account=[Profile alias the command runs as]:ACCOUNT:_default'",
-            "'--account=[Profile alias the command runs as]:ACCOUNT:_codexctl_profiles'",
-        );
-        script = script.replace(
-            "'--account=[Pin this launch to one server account without switching other sessions.]:ACCOUNT:_default'",
-            "'--account=[Pin this launch to one server account without switching other sessions.]:ACCOUNT:_codexctl_profiles'",
-        );
-        script = script.replace(
-            "'--account=[Pin this launch to one server account without switching other sessions]:ACCOUNT:_default'",
-            "'--account=[Pin this launch to one server account without switching other sessions]:ACCOUNT:_codexctl_profiles'",
-        );
+        script = script.replace(":ACCOUNT:_default'", ":ACCOUNT:_codexctl_profiles'");
 
         // Insert profile function before the main _codexctl function
         print!("{profile_fn}{script}");
