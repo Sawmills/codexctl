@@ -1,5 +1,12 @@
 //! Display formatting shared by connected and unconnected status tables.
 
+use std::io::IsTerminal;
+
+/// Whether ANSI color styling should be applied to `stdout` tables and glyphs.
+pub fn use_stdout_color() -> bool {
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+}
+
 /// Display signed percentage points. Ahead of pace carries a warning color.
 pub fn pace_cell(points: Option<f64>) -> comfy_table::Cell {
     let Some(points) = points else {
@@ -7,7 +14,12 @@ pub fn pace_cell(points: Option<f64>) -> comfy_table::Cell {
     };
     let rounded = points.round();
     if rounded > 0.0 {
-        comfy_table::Cell::new(format!("+{rounded:.0} ahead")).fg(comfy_table::Color::Yellow)
+        let cell = comfy_table::Cell::new(format!("+{rounded:.0} ahead"));
+        if use_stdout_color() {
+            cell.fg(comfy_table::Color::Yellow)
+        } else {
+            cell
+        }
     } else if rounded < 0.0 {
         comfy_table::Cell::new(format!("{rounded:.0} behind"))
     } else {

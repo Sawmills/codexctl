@@ -1,3 +1,4 @@
+pub mod alias_suggest;
 pub mod api;
 #[cfg(feature = "central-prototype")]
 pub mod central;

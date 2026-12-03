@@ -144,10 +144,12 @@ See [Pin the Codex Desktop App](docs/central-server.md#pin-the-codex-desktop-app
 
 ```sh
 codexctl status               # Usage windows, resets, credits, state, and fleet pace
+codexctl status --watch       # Live-refreshing terminal fleet view (default 15s)
 codexctl status --json        # Stable machine-readable JSON for scripts
 codexctl rate --minutes 10    # Per-account response and 429 counts from local Codex logs
 codexctl statusline           # Compact cached active-account usage for shell/tmux prompts
-codexctl whoami               # Current active account
+codexctl whoami --json        # Current active account (server, app-auth, or local)
+codexctl doctor               # Diagnose Codex CLI, mode, app-auth, server, and state
 ```
 
 - [Status table columns](docs/status.md)
@@ -163,7 +165,7 @@ codexctl reset work             # Alias for redeeming the soonest-expiring reset
 codexctl resets --claim         # Claim resets about to lapse on exhausted accounts
 ```
 
-Banked resets are only redeemed when an account has an exhausted window, spending the qualifying reset closest to expiry by default (or a specific credit when `--credit` is passed). Explicit account selection (`use`, `switch`, `--account`) never redeems a reset. See [Banked Resets](docs/resets.md).
+Banked resets are only redeemed when an account has an exhausted window, spending the qualifying reset closest to expiry by default (local `codexctl reset --credit <ID>` can target a specific credit). Explicit account selection (`use`, `switch`, `--account`) never redeems a reset. See [Banked Resets](docs/resets.md).
 
 ### Lend Server Accounts to Teammates
 
@@ -200,14 +202,14 @@ codexctl state cap --max-bytes 21474836480      # Dry-run report of local ~/.cod
 
 ## Command Reference
 
-| Group               | Commands                                                                                        |
-| ------------------- | ----------------------------------------------------------------------------------------------- |
-| **Server & SSO**    | `connect`, `disconnect`, `migrate`, `devices`, `app-auth`, `loans`, `relay`, `session-provider` |
-| **Launching**       | `codex` (auto-select, recovery, `--account`), `exec` (local pinned home)                        |
-| **Switching**       | `use`, `switch`, `whoami`, `list`, `label`, `rename`, `remove`                                  |
-| **Auth & Profiles** | `login`, `save`                                                                                 |
-| **Usage & Resets**  | `status`, `statusline`, `rate`, `resets`, `reset`                                               |
-| **Maintenance**     | `state cap`, `completions`                                                                      |
+| Group                   | Commands                                                                                        |
+| ----------------------- | ----------------------------------------------------------------------------------------------- |
+| **Server & SSO**        | `connect`, `disconnect`, `migrate`, `devices`, `app-auth`, `loans`, `relay`, `session-provider` |
+| **Launching**           | `codex` (auto-select, recovery, `--account`), `exec` (local pinned home)                        |
+| **Switching**           | `use`, `switch`, `whoami`, `list`, `label`, `rename`, `remove`                                  |
+| **Auth & Profiles**     | `login`, `save`                                                                                 |
+| **Usage & Diagnostics** | `status` (`--watch`, `--json`), `doctor`, `statusline`, `rate`, `resets`, `reset`               |
+| **Maintenance**         | `state cap`, `completions`                                                                      |
 
 Run `codexctl --help` or `codexctl <command> --help` for full syntax and flags.
 

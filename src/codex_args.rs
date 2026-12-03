@@ -243,5 +243,14 @@ mod tests {
                 session_id: None,
             })
         );
+        assert_eq!(
+            parse_session_invocation(&vec_s(&["resume", SID, "--last"])),
+            Some(SessionInvocation {
+                command: SessionCommand::Resume,
+                is_exec: false,
+                has_last: true,
+                session_id: None,
+            })
+        );
     }
 }

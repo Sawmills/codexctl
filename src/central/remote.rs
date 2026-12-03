@@ -893,6 +893,12 @@ pub fn require_local_exec(alias: &str) -> Result<()> {
     Ok(())
 }
 
+/// Public read-only view of the connected server's account catalog for CLI
+/// commands (`switch`, `doctor`) without exposing internal connection state.
+pub fn catalog_accounts() -> Result<Option<Vec<super::managed::Account>>> {
+    Ok(catalog()?.map(|c| c.accounts))
+}
+
 pub(super) fn catalog() -> Result<Option<Catalog>> {
     catalog_with_timeout(None)
 }

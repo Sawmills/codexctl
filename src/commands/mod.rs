@@ -3,6 +3,7 @@ mod alias;
 pub mod codex;
 pub mod completions;
 pub mod daemon_sync;
+pub mod doctor;
 pub mod exec;
 pub mod label;
 pub mod list;

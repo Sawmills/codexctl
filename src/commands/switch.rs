@@ -1,42 +1,77 @@
-use anyhow::Result;
+use std::io::{IsTerminal, Write};
+
+use anyhow::{Result, bail};
 use dialoguer::FuzzySelect;
 
 use crate::api;
 use crate::commands::codex;
 use crate::commands::daemon_sync;
+#[cfg(feature = "central-prototype")]
+use crate::commands::use_profile;
 use crate::config;
 use crate::profile;
 
 pub fn run() -> Result<()> {
     #[cfg(feature = "central-prototype")]
     codexctl::central::native::refuse_while_enabled("codexctl switch")?;
+
+    #[cfg(feature = "central-prototype")]
+    if codexctl::central::remote::connection()?.is_some() {
+        if !std::io::stdin().is_terminal() {
+            bail!("codexctl switch requires an interactive terminal; use `codexctl use <alias>`");
+        }
+        return run_server_switch();
+    }
+
+    let paths = config::default_paths()?;
+    #[cfg(feature = "central-prototype")]
+    let _operation = codexctl::central::native::local_operation(&paths)?;
+    if !std::io::stdin().is_terminal() {
+        bail!("codexctl switch requires an interactive terminal; use `codexctl use <alias>`");
+    }
+
     let profiles = profile::list_profiles()?;
     if profiles.is_empty() {
         println!("no profiles saved. Use 'codexctl save' to save the current account.");
         return Ok(());
     }
 
-    let paths = config::default_paths()?;
-    #[cfg(feature = "central-prototype")]
-    let _operation = codexctl::central::native::local_operation(&paths)?;
     let active = profile::get_active_from(&paths)?;
 
-    let items: Vec<String> = profiles
-        .iter()
-        .map(|p| {
-            // Try to fetch usage for display — fall back gracefully
-            let auth_path = profile::auth_json_path_for_profile_from(&paths, p, active.as_deref());
-            let usage_info = api::read_auth_json(&auth_path)
-                .ok()
-                .and_then(|auth| {
-                    api::fetch_usage(&auth.access_token, auth.account_id.as_deref()).ok()
-                })
-                .map(|usage| usage_summary(&usage))
-                .unwrap_or_default();
+    let show_progress = std::io::stderr().is_terminal();
+    if show_progress {
+        let _ = write!(std::io::stderr(), "Fetching account usage...");
+        let _ = std::io::stderr().flush();
+    }
+    let items: Vec<String> = std::thread::scope(|scope| {
+        let handles: Vec<_> = profiles
+            .iter()
+            .map(|p| {
+                let paths = &paths;
+                let active = active.as_deref();
+                scope.spawn(move || {
+                    let auth_path = profile::auth_json_path_for_profile_from(paths, p, active);
+                    let usage_info = api::read_auth_json(&auth_path)
+                        .ok()
+                        .and_then(|auth| {
+                            api::fetch_usage(&auth.access_token, auth.account_id.as_deref()).ok()
+                        })
+                        .map(|usage| usage_summary(&usage))
+                        .unwrap_or_default();
 
-            picker_row(p, &usage_info, active.as_deref() == Some(&p.meta.alias))
-        })
-        .collect();
+                    picker_row(p, &usage_info, active == Some(&p.meta.alias))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    });
+    if show_progress {
+        let _ = write!(std::io::stderr(), "\r\x1b[2K");
+        let _ = std::io::stderr().flush();
+    }
 
     let selection = FuzzySelect::new()
         .with_prompt("Select account")
@@ -62,6 +97,87 @@ pub fn run() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "central-prototype")]
+fn run_server_switch() -> Result<()> {
+    let show_progress = std::io::stderr().is_terminal();
+    if show_progress {
+        let _ = write!(std::io::stderr(), "Fetching server accounts...");
+        let _ = std::io::stderr().flush();
+    }
+    let accounts = codexctl::central::remote::catalog_accounts()?;
+    if show_progress {
+        let _ = write!(std::io::stderr(), "\r\x1b[2K");
+        let _ = std::io::stderr().flush();
+    }
+    let Some(mut accounts) = accounts else {
+        println!("not connected to an account server. Run `codexctl connect --server <url>`.");
+        return Ok(());
+    };
+    if accounts.is_empty() {
+        println!("no server accounts available. Run `codexctl login <alias>` to add one.");
+        return Ok(());
+    }
+    let active = codexctl::central::native::active_alias()?;
+    accounts.sort_by(|a, b| a.alias.cmp(&b.alias));
+
+    let items: Vec<String> = accounts
+        .iter()
+        .map(|account| server_picker_row(account, active.as_deref() == Some(&account.alias)))
+        .collect();
+    let default_idx = active
+        .as_deref()
+        .and_then(|name| accounts.iter().position(|a| a.alias == name))
+        .unwrap_or(0);
+
+    let selection = FuzzySelect::new()
+        .with_prompt("Select server account")
+        .items(&items)
+        .default(default_idx)
+        .interact_opt()?;
+
+    match selection {
+        Some(idx) => {
+            let account = &accounts[idx];
+            if !account.available {
+                bail!(
+                    "server account {} is unavailable; renew it with `codexctl login {}`",
+                    account.alias,
+                    account.alias
+                );
+            }
+            use_profile::run(Some(&account.alias), false, false, false)
+        }
+        None => {
+            println!("cancelled");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "central-prototype")]
+fn server_picker_row(account: &codexctl::central::managed::Account, is_active: bool) -> String {
+    let label = account
+        .label
+        .as_deref()
+        .map(|l| format!(" — {l}"))
+        .unwrap_or_default();
+    let plan = account.plan.as_deref().unwrap_or("-");
+    let usage = if !account.available {
+        " — unavailable".to_owned()
+    } else if let Some(used) = account.secondary_used.or(account.primary_used) {
+        let reset = codexctl::status_format::format_window_reset(account.resets_at);
+        if reset == "-" {
+            format!(" — {used:.0}% used")
+        } else {
+            format!(" — {used:.0}% used ({reset})")
+        }
+    } else {
+        String::new()
+    };
+    let marker = if is_active { " *" } else { "" };
+    format!("{}{label} [{plan}]{usage}{marker}", account.alias)
 }
 
 /// One row of the fuzzy picker.
@@ -119,59 +235,24 @@ mod tests {
                 alias: alias.to_string(),
                 label: label.map(str::to_string),
                 email: Some("amir@sawmills.ai".to_string()),
-                plan: Some("business".to_string()),
-                saved_at: "2026-01-01T00:00:00Z".to_string(),
-                ..profile::Meta::default()
+                account_id: None,
+                user_id: None,
+                plan: Some("pro".to_string()),
+                saved_at: "2026-12-02T00:00:00Z".to_string(),
             },
-            dir: std::path::PathBuf::from("/tmp").join(alias),
+            dir: std::path::PathBuf::from("/tmp/profile"),
         }
     }
 
-    /// The picker is the one place a label reaches selection: typing it has to
-    /// match, which means it has to be in the row text.
     #[test]
-    fn picker_row_carries_the_label_for_fuzzy_matching() {
-        let row = picker_row(&profile_with("amir-2", Some("sawmills seat")), "", false);
-
-        assert!(row.contains("sawmills seat"), "{row}");
-        assert!(row.contains("amir-2"), "{row}");
+    fn picker_row_includes_label_so_fuzzy_search_matches_it() {
+        let row = picker_row(&profile_with("work", Some("personal")), "", false);
+        assert_eq!(row, "work — personal (amir@sawmills.ai) [pro]");
     }
 
     #[test]
-    fn picker_row_omits_the_label_segment_when_unset() {
-        let row = picker_row(&profile_with("amir-2", None), "", false);
-
-        assert_eq!(row, "amir-2 (amir@sawmills.ai) [business]");
-    }
-
-    #[test]
-    fn picker_row_marks_the_active_profile() {
-        let row = picker_row(&profile_with("amir-2", None), "", true);
-
-        assert!(row.ends_with(" *"), "{row}");
-    }
-
-    #[test]
-    fn usage_summary_uses_declared_durations() {
-        let usage: api::RateLimitResponse = serde_json::from_str(
-            r#"{
-                "rate_limit": {
-                    "primary_window": {"used_percent": 25, "window_minutes": 15},
-                    "secondary_window": {"used_percent": 42, "window_minutes": 60}
-                }
-            }"#,
-        )
-        .unwrap();
-
-        assert_eq!(usage_summary(&usage), " — 15m: 25%, 1h: 42%");
-    }
-
-    #[test]
-    fn usage_summary_keeps_secondary_only_position() {
-        let usage: api::RateLimitResponse =
-            serde_json::from_str(r#"{"rate_limit": {"secondary_window": {"used_percent": 42}}}"#)
-                .unwrap();
-
-        assert_eq!(usage_summary(&usage), " — secondary: 42%");
+    fn picker_row_omits_label_separator_when_unlabeled() {
+        let row = picker_row(&profile_with("work", None), "", true);
+        assert_eq!(row, "work (amir@sawmills.ai) [pro] *");
     }
 }

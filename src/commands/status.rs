@@ -10,6 +10,7 @@ use crate::commands::resets;
 use crate::config;
 use crate::profile;
 
+#[derive(Clone, Copy)]
 pub enum Filter {
     All,
     RateLimited,
@@ -237,7 +238,43 @@ impl UsageBasedAccount {
     }
 }
 
-pub fn run(filter: Filter, json: bool) -> Result<()> {
+pub fn run(filter: Filter, json: bool, watch_seconds: Option<u64>) -> Result<()> {
+    if let Some(interval) = watch_seconds {
+        return run_watch(filter, interval.max(1));
+    }
+    let show_progress = !json && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    if show_progress {
+        use std::io::Write;
+        let _ = write!(std::io::stderr(), "Fetching account status...");
+        let _ = std::io::stderr().flush();
+    }
+    let result = run_once(filter, json);
+    if show_progress {
+        use std::io::Write;
+        let _ = write!(std::io::stderr(), "\r\x1b[2K");
+        let _ = std::io::stderr().flush();
+    }
+    result
+}
+
+fn run_watch(filter: Filter, interval_secs: u64) -> Result<()> {
+    use std::io::Write;
+    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    loop {
+        if is_tty {
+            print!("\x1b[2J\x1b[H");
+        }
+        let now = chrono::Local::now().format("%H:%M:%S");
+        println!("codexctl status — {now} (refreshing every {interval_secs}s, Ctrl-C to quit)\n");
+        if let Err(error) = run_once(filter, false) {
+            eprintln!("error: {error:#}");
+        }
+        let _ = std::io::stdout().flush();
+        std::thread::sleep(std::time::Duration::from_secs(interval_secs));
+    }
+}
+
+fn run_once(filter: Filter, json: bool) -> Result<()> {
     #[cfg(feature = "central-prototype")]
     if codexctl::central::remote::show(
         true,

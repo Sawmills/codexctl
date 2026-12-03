@@ -347,34 +347,79 @@ fn refresh_locked(paths: &Paths, state: &mut State) -> Result<&'static str> {
     Ok("token rewritten")
 }
 
-fn status() -> Result<()> {
+/// Read-only snapshot of the enabled `app-auth` state, shared by `app-auth status`,
+/// `whoami`, and `doctor`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AppAuthSnapshot {
+    pub alias: String,
+    pub file_status: String,
+    pub file_is_ours: bool,
+    pub token_expires_in_minutes: Option<i64>,
+    pub last_ok: Option<bool>,
+    pub last_at: Option<String>,
+    pub last_detail: Option<String>,
+    pub agent_installed: bool,
+}
+
+/// Inspect `app-auth` without mutating files or contacting the server.
+/// Returns `Ok(None)` when `app-auth` is not enabled.
+pub fn snapshot() -> Result<Option<AppAuthSnapshot>> {
     let paths = Paths::new()?;
+    if !paths.state().try_exists()? {
+        return Ok(None);
+    }
     let state = read_state(&paths)?;
-    let file = match file_state(&paths, Some(&state))? {
-        FileState::Ours => match current_access_token(&paths)?.and_then(|t| claims(&t).ok()) {
-            Some(claims) => format!(
-                "written by app-auth, token expires in {} min",
-                (claims.exp - now()) / 60
-            ),
-            None => "written by app-auth".to_owned(),
-        },
-        FileState::Foreign => "replaced by another login".to_owned(),
-        FileState::Missing => "missing".to_owned(),
+    let (file_status, file_is_ours, token_expires_in_minutes) =
+        match file_state(&paths, Some(&state))? {
+            FileState::Ours => match current_access_token(&paths)?.and_then(|t| claims(&t).ok()) {
+                Some(claims) => {
+                    let mins = (claims.exp - now()) / 60;
+                    (
+                        format!("written by app-auth, token expires in {mins} min"),
+                        true,
+                        Some(mins),
+                    )
+                }
+                None => ("written by app-auth".to_owned(), true, None),
+            },
+            FileState::Foreign => ("replaced by another login".to_owned(), false, None),
+            FileState::Missing => ("missing".to_owned(), false, None),
+        };
+    let agent_installed = agent_path()?.try_exists()?;
+    Ok(Some(AppAuthSnapshot {
+        alias: state.alias,
+        file_status,
+        file_is_ours,
+        token_expires_in_minutes,
+        last_ok: state.last.as_ref().map(|l| l.ok),
+        last_at: state.last.as_ref().map(|l| l.at.clone()),
+        last_detail: state.last.as_ref().map(|l| l.detail.clone()),
+        agent_installed,
+    }))
+}
+
+fn status() -> Result<()> {
+    let Some(snap) = snapshot()? else {
+        bail!("app-auth is not enabled; run codexctl app-auth enable --account <alias>");
     };
-    println!("account   {}", state.alias);
-    println!("file      {file}");
-    match &state.last {
-        Some(last) => println!(
+    println!("account   {}", snap.alias);
+    println!("file      {}", snap.file_status);
+    match (
+        snap.last_ok,
+        snap.last_at.as_deref(),
+        snap.last_detail.as_deref(),
+    ) {
+        (Some(ok), Some(at), Some(detail)) => println!(
             "last      {} at {}: {}",
-            if last.ok { "ok" } else { "failed" },
-            last.at,
-            last.detail
+            if ok { "ok" } else { "failed" },
+            at,
+            detail
         ),
-        None => println!("last      none"),
+        _ => println!("last      none"),
     }
     println!(
         "agent     {}",
-        if agent_path()?.try_exists()? {
+        if snap.agent_installed {
             "installed"
         } else {
             "not installed"
