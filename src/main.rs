@@ -4,14 +4,25 @@ use codexctl::{api, config, daemon, profile, store};
 
 #[cfg(feature = "central-prototype")]
 use clap::ArgGroup;
+use clap::builder::styling::{AnsiColor, Effects, Styles};
 use clap::{Parser, Subcommand};
 use clap_complete::Shell;
+
+const CLI_STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
+    .usage(AnsiColor::Cyan.on_default().effects(Effects::BOLD))
+    .literal(AnsiColor::Green.on_default().effects(Effects::BOLD))
+    .placeholder(AnsiColor::Cyan.on_default())
+    .valid(AnsiColor::Green.on_default())
+    .invalid(AnsiColor::Red.on_default().effects(Effects::BOLD));
 
 #[derive(Parser)]
 #[command(
     name = "codexctl",
-    about = "Manage multiple Codex CLI accounts",
-    version
+    about = "Manage multiple OpenAI Codex CLI accounts",
+    version,
+    styles = CLI_STYLES,
+    after_help = "Examples:\n  codexctl status                      Show usage, resets, and fleet pace\n  codexctl codex                       Launch Codex on the least-loaded account\n  codexctl codex --account work fork <ID>  Fork an openai session onto work\n  codexctl switch                      Fuzzy-pick an account interactively\n  codexctl doctor                      Diagnose mode, auth, server, and Codex state"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -20,68 +31,27 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    #[cfg(feature = "central-prototype")]
-    /// Connect this machine to an account server with company SSO.
-    Connect {
+    /// Run Codex with recovery, or pin one session to a server account
+    Codex {
+        /// Pin this launch to one server account without switching other sessions.
+        #[arg(long, conflicts_with = "allow_resets")]
+        account: Option<String>,
+        /// Prompt sent when the wrapper resumes after switching profiles
+        #[arg(long, default_value = commands::codex::DEFAULT_RECOVERY_PROMPT)]
+        recovery_prompt: String,
+        /// Allow a pinned launch or recovery to use a credit-billing account without
+        /// prompting (use for unattended runs; it may spend credits)
         #[arg(long)]
-        server: String,
+        allow_billing: bool,
+        /// Allow recovery to redeem a banked rate-limit reset without
+        /// prompting (use for unattended runs; resets are scarce and expire).
+        /// A reset that would lapse before its window resets anyway is always
+        /// redeemed without prompting, flag or not.
         #[arg(long)]
-        name: Option<String>,
-        #[arg(long)]
-        no_browser: bool,
-    },
-    #[cfg(feature = "central-prototype")]
-    /// Restore the previous provider. Optionally forget this machine's registration.
-    Disconnect {
-        #[arg(long)]
-        forget: bool,
-    },
-    #[cfg(feature = "central-prototype")]
-    /// Transfer local profiles to the server after stopping all credential owners.
-    Migrate {
-        #[arg(long)]
-        all: bool,
-        #[arg(long)]
-        exclusive_owner: bool,
-    },
-    #[cfg(feature = "central-prototype")]
-    /// Repair or restore saved session providers in the active Codex home.
-    SessionProvider {
-        #[command(subcommand)]
-        action: codexctl::central::native::SessionProviderAction,
-    },
-    #[cfg(feature = "central-prototype")]
-    /// Run the loopback relay that adds retry advice for Codex lanes.
-    Relay {
-        #[command(subcommand)]
-        action: codexctl::relay::cli::RelayAction,
-    },
-    #[cfg(feature = "central-prototype")]
-    /// List your registered devices, or revoke one.
-    Devices {
-        #[arg(long)]
-        revoke: Option<String>,
-    },
-    /// Pin the Codex desktop app to a server account with ChatGPT features.
-    #[cfg(feature = "central-prototype")]
-    AppAuth {
-        #[command(subcommand)]
-        action: codexctl::central::native::AppAuthAction,
-    },
-    #[cfg(feature = "central-prototype")]
-    /// Lend a server account to a teammate, or manage your loans.
-    Loans {
-        #[command(subcommand)]
-        action: codexctl::central::loans::client::LoansAction,
-    },
-    #[cfg(feature = "central-prototype")]
-    #[command(hide = true)]
-    #[command(group(ArgGroup::new("token_source").required(true).args(["connection", "active"])))]
-    CentralToken {
-        #[arg(long)]
-        connection: Option<std::path::PathBuf>,
-        #[arg(long)]
-        active: bool,
+        allow_resets: bool,
+        /// Arguments forwarded to codex
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
     /// Show rate limit status for all accounts
     Status {
@@ -94,16 +64,62 @@ enum Commands {
         /// Show only usage-based accounts
         #[arg(long, conflicts_with = "rate_limited")]
         usage_based: bool,
+        /// Continuously refresh the status view every N seconds (default: 15)
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            num_args = 0..=1,
+            default_missing_value = "15",
+            conflicts_with = "json",
+            value_parser = clap::value_parser!(u64).range(1..=3600)
+        )]
+        watch: Option<u64>,
     },
-    /// Read per-account response and 429 counts from this host's Codex logs
-    Rate {
+    /// Switch to a profile by alias (or most available if omitted)
+    Use {
+        /// Profile alias to switch to (auto-selects most available if omitted)
+        #[arg(conflicts_with = "history")]
+        alias: Option<String>,
+        /// Print recent active-account pointer changes without changing accounts
+        #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "20", conflicts_with_all = ["allow_billing", "allow_resets", "restart_daemon"])]
+        history: Option<usize>,
+        /// Print history as a JSON array
+        #[arg(long, requires = "history")]
+        json: bool,
+        /// Deprecated compatibility flag. Automatic selection now warns and
+        /// continues without prompting.
+        #[arg(long, hide = true)]
+        allow_billing: bool,
+        /// When auto-selecting and no account has headroom left, redeem a
+        /// banked reset without prompting (resets are scarce and expire)
+        #[arg(long)]
+        allow_resets: bool,
+        /// Restart the Codex app-server daemon without prompting when it
+        /// still runs on another account, then resume the sessions it stops
+        /// with no sandbox and no approval prompts
+        #[arg(long)]
+        restart_daemon: bool,
+    },
+    /// Interactive fuzzy picker to switch accounts
+    Switch,
+    /// Show current active account
+    Whoami {
+        /// Print machine-readable JSON
         #[arg(long)]
         json: bool,
-        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=525600))]
-        minutes: u32,
     },
-    /// Print cached active-account usage for prompts. Silent on unavailable data.
-    Statusline,
+    /// Diagnose Codex CLI, active mode, app-auth, account server, and local state
+    Doctor {
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List saved profiles and server accounts
+    List {
+        /// Print a versioned JSON document
+        #[arg(long)]
+        json: bool,
+    },
     /// Log into a local Codex account or renew an existing server account
     Login {
         /// Profile alias to save the login as
@@ -153,33 +169,11 @@ enum Commands {
         /// Label text (omit to clear the label)
         text: Option<String>,
     },
-    /// Switch to a profile by alias (or most available if omitted)
-    Use {
-        /// Profile alias to switch to (auto-selects most available if omitted)
-        #[arg(conflicts_with = "history")]
-        alias: Option<String>,
-        /// Print recent active-account pointer changes without changing accounts
-        #[arg(long, value_name = "N", num_args = 0..=1, default_missing_value = "20", conflicts_with_all = ["allow_billing", "allow_resets", "restart_daemon"])]
-        history: Option<usize>,
-        /// Print history as a JSON array
-        #[arg(long, requires = "history")]
-        json: bool,
-        /// Deprecated compatibility flag. Automatic selection now warns and
-        /// continues without prompting.
-        #[arg(long, hide = true)]
-        allow_billing: bool,
-        /// When auto-selecting and no account has headroom left, redeem a
-        /// banked reset without prompting (resets are scarce and expire)
-        #[arg(long)]
-        allow_resets: bool,
-        /// Restart the Codex app-server daemon without prompting when it
-        /// still runs on another account, then resume the sessions it stops
-        /// with no sandbox and no approval prompts
-        #[arg(long)]
-        restart_daemon: bool,
+    /// Remove a saved profile
+    Remove {
+        /// Profile alias to remove
+        alias: String,
     },
-    /// Interactive fuzzy picker to switch accounts
-    Switch,
     /// List banked rate-limit resets across all accounts
     Resets {
         /// Redeem one banked reset for an exhausted account
@@ -207,40 +201,68 @@ enum Commands {
         #[arg(long)]
         credit: Option<String>,
     },
-    /// List saved profiles
-    List {
-        /// Print a versioned JSON document
+    #[cfg(feature = "central-prototype")]
+    /// Lend a server account to a teammate, or manage your loans.
+    Loans {
+        #[command(subcommand)]
+        action: codexctl::central::loans::client::LoansAction,
+    },
+    /// Pin the Codex desktop app to a server account with ChatGPT features.
+    #[cfg(feature = "central-prototype")]
+    AppAuth {
+        #[command(subcommand)]
+        action: codexctl::central::native::AppAuthAction,
+    },
+    #[cfg(feature = "central-prototype")]
+    /// Connect this machine to an account server with company SSO.
+    Connect {
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        no_browser: bool,
+    },
+    #[cfg(feature = "central-prototype")]
+    /// Restore the previous provider. Optionally forget this machine's registration.
+    Disconnect {
+        #[arg(long)]
+        forget: bool,
+    },
+    #[cfg(feature = "central-prototype")]
+    /// Transfer local profiles to the server after stopping all credential owners.
+    Migrate {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        exclusive_owner: bool,
+    },
+    #[cfg(feature = "central-prototype")]
+    /// List your registered devices, or revoke one.
+    Devices {
+        #[arg(long)]
+        revoke: Option<String>,
+    },
+    /// Read per-account response and 429 counts from this host's Codex logs
+    Rate {
         #[arg(long)]
         json: bool,
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=525600))]
+        minutes: u32,
     },
-    /// Remove a saved profile
-    Remove {
-        /// Profile alias to remove
-        alias: String,
+    /// Print cached active-account usage for prompts. Silent on unavailable data.
+    Statusline,
+    #[cfg(feature = "central-prototype")]
+    /// Repair or restore saved session providers in the active Codex home.
+    SessionProvider {
+        #[command(subcommand)]
+        action: codexctl::central::native::SessionProviderAction,
     },
-    /// Show current active account
-    Whoami,
-    /// Run Codex with recovery, or pin one session to a server account
-    Codex {
-        /// Pin this launch to one server account without switching other sessions.
-        #[arg(long, conflicts_with = "allow_resets")]
-        account: Option<String>,
-        /// Prompt sent when the wrapper resumes after switching profiles
-        #[arg(long, default_value = commands::codex::DEFAULT_RECOVERY_PROMPT)]
-        recovery_prompt: String,
-        /// Allow a pinned launch or recovery to use a credit-billing account without
-        /// prompting (use for unattended runs; it may spend credits)
-        #[arg(long)]
-        allow_billing: bool,
-        /// Allow recovery to redeem a banked rate-limit reset without
-        /// prompting (use for unattended runs; resets are scarce and expire).
-        /// A reset that would lapse before its window resets anyway is always
-        /// redeemed without prompting, flag or not.
-        #[arg(long)]
-        allow_resets: bool,
-        /// Arguments forwarded to codex
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+    #[cfg(feature = "central-prototype")]
+    /// Run the loopback relay that adds retry advice for Codex lanes.
+    Relay {
+        #[command(subcommand)]
+        action: codexctl::relay::cli::RelayAction,
     },
     /// Maintain the local Codex state directory.
     State {
@@ -261,6 +283,17 @@ enum Commands {
     Completions {
         /// Shell to generate completions for
         shell: Shell,
+    },
+    #[command(hide = true)]
+    CompleteAliases,
+    #[cfg(feature = "central-prototype")]
+    #[command(hide = true)]
+    #[command(group(ArgGroup::new("token_source").required(true).args(["connection", "active"])))]
+    CentralToken {
+        #[arg(long)]
+        connection: Option<std::path::PathBuf>,
+        #[arg(long)]
+        active: bool,
     },
 }
 
@@ -297,7 +330,7 @@ fn main() {
     // exits while parsing help, version, and invalid commands, and shell
     // completion generation does not need the profile store.
     let needs_store = match &cli.command {
-        Commands::Completions { .. } => false,
+        Commands::Completions { .. } | Commands::CompleteAliases | Commands::Doctor { .. } => false,
         // Relay clients must not create keys or repair permissions before proof.
         #[cfg(feature = "central-prototype")]
         Commands::Relay { .. } => false,
@@ -309,7 +342,7 @@ fn main() {
     }
 
     #[cfg(feature = "central-prototype")]
-    if matches!(&cli.command, Commands::Save { .. } | Commands::Switch)
+    if matches!(&cli.command, Commands::Save { .. })
         && let Err(error) = codexctl::central::native::require_local_mode()
     {
         eprintln!("error: {error:#}");
@@ -345,6 +378,7 @@ fn main() {
             json,
             rate_limited,
             usage_based,
+            watch,
         } => {
             let filter = if rate_limited {
                 commands::status::Filter::RateLimited
@@ -353,7 +387,7 @@ fn main() {
             } else {
                 commands::status::Filter::All
             };
-            commands::status::run(filter, json)
+            commands::status::run(filter, json, watch)
         }
         Commands::Login {
             ref alias,
@@ -457,7 +491,12 @@ fn main() {
         } => commands::resets::run_redeem(alias.as_deref(), yes, credit.as_deref()),
         Commands::List { json } => commands::list::run(json),
         Commands::Remove { ref alias } => commands::remove::run(alias),
-        Commands::Whoami => commands::whoami::run(),
+        Commands::Whoami { json } => commands::whoami::run(json),
+        Commands::Doctor { json } => match commands::doctor::run(json) {
+            Ok(0) => Ok(()),
+            Ok(code) => std::process::exit(code),
+            Err(error) => Err(error),
+        },
         Commands::Codex {
             ref account,
             ref args,
@@ -504,6 +543,10 @@ fn main() {
             ref args,
         } => codex_command_outcome(commands::exec::run(account, args)).into_result(),
         Commands::Completions { shell } => commands::completions::run(shell),
+        Commands::CompleteAliases => {
+            commands::completions::print_aliases();
+            Ok(())
+        }
     };
 
     if let Err(e) = result {

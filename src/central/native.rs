@@ -20,7 +20,10 @@ use toml_edit::{DocumentMut, Item, Table, value};
 
 mod app_auth;
 mod launch;
-pub use app_auth::{AppAuthAction, refuse_app_auth, refuse_while_enabled, run as run_app_auth};
+pub use app_auth::{
+    AppAuthAction, AppAuthSnapshot, refuse_app_auth, refuse_while_enabled, run as run_app_auth,
+    snapshot as app_auth_snapshot,
+};
 pub(super) use launch::LaunchSignals;
 #[cfg(feature = "central-prototype")]
 pub use launch::pinned_arguments;

@@ -382,9 +382,19 @@ pub(super) fn catalog_connection<'a>(
         .iter()
         .find(|a| a.alias.eq_ignore_ascii_case(alias))
         .with_context(|| {
-            format!(
-                "server account {alias} not found; run codexctl list (it may have been renamed)"
-            )
+            let hint = crate::alias_suggest::did_you_mean(
+                alias,
+                catalog.accounts.iter().map(|a| a.alias.as_str()),
+            );
+            if hint.is_empty() {
+                format!(
+                    "server account {alias} not found; run codexctl list (it may have been renamed)"
+                )
+            } else {
+                format!(
+                    "server account {alias} not found{hint} Run codexctl list (it may have been renamed)"
+                )
+            }
         })?;
     if !account.available {
         bail!("server account {} is unavailable", account.alias);

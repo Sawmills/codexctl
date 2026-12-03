@@ -893,6 +893,53 @@ pub fn require_local_exec(alias: &str) -> Result<()> {
     Ok(())
 }
 
+/// Offline list of known server aliases (from `.catalog.json` and local
+/// connection records) for shell completion. Never performs network I/O.
+pub fn cached_aliases() -> Vec<String> {
+    let Ok(directory) = root() else {
+        return Vec::new();
+    };
+    let mut aliases = Vec::new();
+    if let Ok(bytes) = vault::private_read(&directory.join(".catalog.json"))
+        && let Ok(known) = serde_json::from_slice::<KnownAliases>(&bytes)
+    {
+        aliases.extend(known.aliases);
+    }
+    if let Ok(entries) = std::fs::read_dir(&directory) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json")
+                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && !stem.starts_with('.')
+            {
+                aliases.push(stem.to_owned());
+            }
+        }
+    }
+    let borrowed = directory.join("borrowed");
+    if let Ok(lenders) = std::fs::read_dir(&borrowed) {
+        for lender in lenders.flatten() {
+            let Some(lender_name) = lender.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if let Ok(grants) = std::fs::read_dir(lender.path()) {
+                for grant in grants.flatten() {
+                    let path = grant.path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("json")
+                        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                        && !stem.starts_with('.')
+                    {
+                        aliases.push(format!("{lender_name}/{stem}"));
+                    }
+                }
+            }
+        }
+    }
+    aliases.sort();
+    aliases.dedup();
+    aliases
+}
+
 pub(super) fn catalog() -> Result<Option<Catalog>> {
     catalog_with_timeout(None)
 }

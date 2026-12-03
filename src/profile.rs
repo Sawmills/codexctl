@@ -89,7 +89,13 @@ pub fn get_profile_from(paths: &Paths, alias: &str) -> Result<Profile> {
     let alias = store::validate_alias(alias)?;
     let dir = store::profile_dir(paths, alias)?;
     if !dir.exists() {
-        anyhow::bail!("profile '{}' not found", alias);
+        let existing: Vec<String> = list_profiles_from(paths)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.meta.alias)
+            .collect();
+        let hint = crate::alias_suggest::did_you_mean(alias, existing.iter().map(String::as_str));
+        anyhow::bail!("profile '{}' not found{hint}", alias);
     }
     let meta_path = dir.join("meta.json");
     let contents = std::fs::read_to_string(&meta_path)
@@ -777,7 +783,13 @@ pub fn delete_profile_from(paths: &Paths, alias: &str) -> Result<()> {
     let _lock = store::lock(paths)?;
     let dir = store::profile_dir(paths, alias)?;
     if !dir.exists() {
-        anyhow::bail!("profile '{}' not found", alias);
+        let existing: Vec<String> = list_profiles_from(paths)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.meta.alias)
+            .collect();
+        let hint = crate::alias_suggest::did_you_mean(alias, existing.iter().map(String::as_str));
+        anyhow::bail!("profile '{}' not found{hint}", alias);
     }
     std::fs::remove_dir_all(&dir).with_context(|| format!("failed to remove {}", dir.display()))?;
     Ok(())
