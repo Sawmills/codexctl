@@ -43,11 +43,21 @@ jobs:
 
   check:
     name: Check
-    # trunk-ignore(actionlint/runner-label): Namespace fleet-medium profile
-    runs-on: namespace-profile-fleet-medium
+    # trunk-ignore(actionlint/runner-label): Existing Namespace fallback
+    runs-on: >-
+      ${{ github.repository == 'Sawmills/codexctl' && vars.RUNNER_PROVIDER == 'runson' &&
+      vars.RUNSON_CODEXCTL_CHECK == 'runson' && github.event_name == 'pull_request' &&
+      github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository &&
+      format('runs-on={0}/cpu=4/ram=8/family=c8a.xlarge/image=ubuntu24-full-x64/spot=false/retry=false/ssh=false/volume=80gb:gp3', github.run_id) ||
+      'namespace-profile-fleet-medium' }}
     services:
       postgres:
-        image: postgres:16
+        image: >-
+          ${{ github.repository == 'Sawmills/codexctl' && vars.RUNNER_PROVIDER == 'runson' &&
+          vars.RUNSON_CODEXCTL_CHECK == 'runson' && github.event_name == 'pull_request' &&
+          github.base_ref == 'main' && github.event.pull_request.head.repo.full_name == github.repository &&
+          '381491904193.dkr.ecr.us-east-1.amazonaws.com/runs-on-hub-cache/library/postgres:16' ||
+          'postgres:16' }}
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
           POSTGRES_DB: codexctl
