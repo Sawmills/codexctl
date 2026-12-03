@@ -4,7 +4,8 @@ use std::io::IsTerminal;
 
 /// Whether ANSI color styling should be applied to `stdout` tables and glyphs.
 pub fn use_stdout_color() -> bool {
-    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
+    std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
 }
 
 /// Display signed percentage points. Ahead of pace carries a warning color.

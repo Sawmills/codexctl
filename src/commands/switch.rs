@@ -1,4 +1,5 @@
 use std::io::{IsTerminal, Write};
+use std::sync::Mutex;
 
 use anyhow::{Result, bail};
 use dialoguer::FuzzySelect;
@@ -11,6 +12,8 @@ use crate::commands::use_profile;
 use crate::config;
 use crate::profile;
 
+const MAX_USAGE_FETCH_WORKERS: usize = 4;
+
 pub fn run() -> Result<()> {
     #[cfg(feature = "central-prototype")]
     codexctl::central::native::refuse_while_enabled("codexctl switch")?;
@@ -20,7 +23,7 @@ pub fn run() -> Result<()> {
         if !std::io::stdin().is_terminal() {
             bail!("codexctl switch requires an interactive terminal; use `codexctl use <alias>`");
         }
-        return run_server_switch();
+        return run_connected_switch();
     }
 
     let paths = config::default_paths()?;
@@ -37,41 +40,7 @@ pub fn run() -> Result<()> {
     }
 
     let active = profile::get_active_from(&paths)?;
-
-    let show_progress = std::io::stderr().is_terminal();
-    if show_progress {
-        let _ = write!(std::io::stderr(), "Fetching account usage...");
-        let _ = std::io::stderr().flush();
-    }
-    let items: Vec<String> = std::thread::scope(|scope| {
-        let handles: Vec<_> = profiles
-            .iter()
-            .map(|p| {
-                let paths = &paths;
-                let active = active.as_deref();
-                scope.spawn(move || {
-                    let auth_path = profile::auth_json_path_for_profile_from(paths, p, active);
-                    let usage_info = api::read_auth_json(&auth_path)
-                        .ok()
-                        .and_then(|auth| {
-                            api::fetch_usage(&auth.access_token, auth.account_id.as_deref()).ok()
-                        })
-                        .map(|usage| usage_summary(&usage))
-                        .unwrap_or_default();
-
-                    picker_row(p, &usage_info, active == Some(&p.meta.alias))
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().unwrap_or_default())
-            .collect()
-    });
-    if show_progress {
-        let _ = write!(std::io::stderr(), "\r\x1b[2K");
-        let _ = std::io::stderr().flush();
-    }
+    let items = fetch_local_picker_rows(&paths, &profiles, active.as_deref());
 
     let selection = FuzzySelect::new()
         .with_prompt("Select account")
@@ -99,56 +68,156 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+fn fetch_local_picker_rows(
+    paths: &config::Paths,
+    profiles: &[profile::Profile],
+    active: Option<&str>,
+) -> Vec<String> {
+    let show_progress = std::io::stderr().is_terminal();
+    if show_progress {
+        let _ = write!(std::io::stderr(), "Fetching account usage...");
+        let _ = std::io::stderr().flush();
+    }
+    let worker_count = profiles.len().clamp(1, MAX_USAGE_FETCH_WORKERS);
+    let next_index = Mutex::new(0usize);
+    let results: Mutex<Vec<Option<String>>> = Mutex::new(vec![None; profiles.len()]);
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    let idx = {
+                        let mut guard = next_index.lock().unwrap();
+                        if *guard >= profiles.len() {
+                            break;
+                        }
+                        let i = *guard;
+                        *guard += 1;
+                        i
+                    };
+                    let p = &profiles[idx];
+                    let auth_path = profile::auth_json_path_for_profile_from(paths, p, active);
+                    let usage_info = api::read_auth_json(&auth_path)
+                        .ok()
+                        .and_then(|auth| {
+                            api::fetch_usage(&auth.access_token, auth.account_id.as_deref()).ok()
+                        })
+                        .map(|usage| usage_summary(&usage))
+                        .unwrap_or_default();
+                    let row = picker_row(p, &usage_info, active == Some(&p.meta.alias));
+                    results.lock().unwrap()[idx] = Some(row);
+                }
+            });
+        }
+    });
+    if show_progress {
+        let _ = write!(std::io::stderr(), "\r\x1b[2K");
+        let _ = std::io::stderr().flush();
+    }
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect()
+}
+
 #[cfg(feature = "central-prototype")]
-fn run_server_switch() -> Result<()> {
+enum ConnectedChoice {
+    Server { alias: String, available: bool },
+    Local { alias: String },
+}
+
+#[cfg(feature = "central-prototype")]
+fn run_connected_switch() -> Result<()> {
     let show_progress = std::io::stderr().is_terminal();
     if show_progress {
         let _ = write!(std::io::stderr(), "Fetching server accounts...");
         let _ = std::io::stderr().flush();
     }
-    let accounts = codexctl::central::remote::catalog_accounts()?;
+    let fetched = codexctl::central::remote::accounts();
     if show_progress {
         let _ = write!(std::io::stderr(), "\r\x1b[2K");
         let _ = std::io::stderr().flush();
     }
-    let Some(mut accounts) = accounts else {
+    let Some(mut accounts) = fetched? else {
         println!("not connected to an account server. Run `codexctl connect --server <url>`.");
         return Ok(());
     };
-    if accounts.is_empty() {
-        println!("no server accounts available. Run `codexctl login <alias>` to add one.");
+    let paths = config::default_paths()?;
+    let local_profiles = profile::list_profiles_from(&paths).unwrap_or_default();
+    if accounts.is_empty() && local_profiles.is_empty() {
+        println!("no accounts available. Run `codexctl login <alias>` to add one.");
         return Ok(());
     }
-    let active = codexctl::central::native::active_alias()?;
-    accounts.sort_by(|a, b| a.alias.cmp(&b.alias));
 
-    let items: Vec<String> = accounts
-        .iter()
-        .map(|account| server_picker_row(account, active.as_deref() == Some(&account.alias)))
-        .collect();
-    let default_idx = active
-        .as_deref()
-        .and_then(|name| accounts.iter().position(|a| a.alias == name))
-        .unwrap_or(0);
+    let active_server = codexctl::central::native::active_alias()?;
+    let active_local = if active_server.is_none() {
+        profile::get_active_from(&paths)?
+    } else {
+        None
+    };
+
+    accounts.sort_by(|a, b| a.alias.cmp(&b.alias));
+    let mut choices = Vec::new();
+    let mut items = Vec::new();
+    let mut default_idx = 0usize;
+
+    for account in &accounts {
+        let is_active = active_server.as_deref() == Some(&account.alias);
+        if is_active {
+            default_idx = items.len();
+        }
+        items.push(server_picker_row(account, is_active));
+        choices.push(ConnectedChoice::Server {
+            alias: account.alias.clone(),
+            available: account.available,
+        });
+    }
+    for local in &local_profiles {
+        if accounts
+            .iter()
+            .any(|a| a.alias.eq_ignore_ascii_case(&local.meta.alias))
+        {
+            continue;
+        }
+        let is_active = active_local.as_deref() == Some(&local.meta.alias);
+        if is_active {
+            default_idx = items.len();
+        }
+        items.push(format!("{} [local]", picker_row(local, "", is_active)));
+        choices.push(ConnectedChoice::Local {
+            alias: local.meta.alias.clone(),
+        });
+    }
 
     let selection = FuzzySelect::new()
-        .with_prompt("Select server account")
+        .with_prompt("Select account")
         .items(&items)
         .default(default_idx)
         .interact_opt()?;
 
     match selection {
-        Some(idx) => {
-            let account = &accounts[idx];
-            if !account.available {
-                bail!(
-                    "server account {} is unavailable; renew it with `codexctl login {}`",
-                    account.alias,
-                    account.alias
-                );
+        Some(idx) => match &choices[idx] {
+            ConnectedChoice::Server { alias, available } => {
+                if !available {
+                    bail!(
+                        "server account {alias} is unavailable; renew it with `codexctl login {alias}`"
+                    );
+                }
+                let restart_daemon = if crate::daemon::running_pid(&paths.codex_home()).is_some() {
+                    dialoguer::Confirm::new()
+                        .with_prompt(
+                            "Codex app-server daemon is running. Restart it to apply the switch?",
+                        )
+                        .default(false)
+                        .interact()?
+                } else {
+                    false
+                };
+                use_profile::run(Some(alias), false, false, restart_daemon)
             }
-            use_profile::run(Some(&account.alias), false, false, false)
-        }
+            ConnectedChoice::Local { alias } => use_profile::run(Some(alias), false, false, false),
+        },
         None => {
             println!("cancelled");
             Ok(())
@@ -157,27 +226,45 @@ fn run_server_switch() -> Result<()> {
 }
 
 #[cfg(feature = "central-prototype")]
+fn sanitize_picker_text(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect()
+}
+
+#[cfg(feature = "central-prototype")]
 fn server_picker_row(account: &codexctl::central::managed::Account, is_active: bool) -> String {
+    let alias = sanitize_picker_text(&account.alias, 80);
     let label = account
         .label
         .as_deref()
-        .map(|l| format!(" — {l}"))
+        .map(|l| format!(" — {}", sanitize_picker_text(l, 60)))
         .unwrap_or_default();
-    let plan = account.plan.as_deref().unwrap_or("-");
+    let plan = sanitize_picker_text(account.plan.as_deref().unwrap_or("-"), 40);
     let usage = if !account.available {
         " — unavailable".to_owned()
-    } else if let Some(used) = account.secondary_used.or(account.primary_used) {
-        let reset = codexctl::status_format::format_window_reset(account.resets_at);
-        if reset == "-" {
-            format!(" — {used:.0}% used")
-        } else {
-            format!(" — {used:.0}% used ({reset})")
-        }
     } else {
-        String::new()
+        let mut parts = Vec::new();
+        if let Some(short) = account.primary_used {
+            parts.push(format!("5h: {short:.0}%"));
+        }
+        if let Some(long) = account.secondary_used {
+            parts.push(format!("7d: {long:.0}%"));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            let reset = codexctl::status_format::format_window_reset(account.resets_at);
+            if reset == "-" {
+                format!(" — {}", parts.join(", "))
+            } else {
+                format!(" — {} ({reset})", parts.join(", "))
+            }
+        }
     };
     let marker = if is_active { " *" } else { "" };
-    format!("{}{label} [{plan}]{usage}{marker}", account.alias)
+    format!("{alias}{label} [{plan}]{usage}{marker}")
 }
 
 /// One row of the fuzzy picker.

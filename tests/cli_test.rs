@@ -992,10 +992,22 @@ fn doctor_json_reports_structured_checks() {
 
     let doc: serde_json::Value =
         serde_json::from_slice(&output.stdout).expect("doctor --json must emit valid JSON");
-    assert!(doc.get("ok").and_then(|v| v.as_bool()).is_some());
+    assert_eq!(
+        doc["ok"].as_bool(),
+        Some(output.status.success()),
+        "doctor JSON `ok` must match exit code"
+    );
     let checks = doc["checks"].as_array().expect("checks array");
-    assert!(checks.iter().any(|c| c["id"] == "active_mode"));
-    assert!(checks.iter().any(|c| c["id"] == "codex_state"));
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["id"] == "active_mode" && c["status"] == "warn")
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["id"] == "codex_state" && c["status"] == "ok")
+    );
 }
 
 #[test]
@@ -1011,6 +1023,30 @@ fn whoami_json_reports_none_and_local_modes() {
     assert!(output.status.success(), "{output:?}");
     let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(doc["mode"], "none");
+
+    let work_dir = home.path().join(".codexctl/profiles/work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    std::fs::write(
+        work_dir.join("meta.json"),
+        r#"{"alias":"work","email":"a@example.com","plan":"pro","label":"team","saved_at":"2026-12-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    std::fs::write(home.path().join(".codexctl/active"), "work\n").unwrap();
+
+    let output = Command::cargo_bin("codexctl")
+        .unwrap()
+        .env("HOME", home.path())
+        .env_remove("CODEX_HOME")
+        .args(["whoami", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(doc["mode"], "local");
+    assert_eq!(doc["alias"], "work");
+    assert_eq!(doc["email"], "a@example.com");
+    assert_eq!(doc["plan"], "pro");
+    assert_eq!(doc["label"], "team");
 }
 
 #[test]
@@ -1067,6 +1103,10 @@ fn zsh_completions_include_central_aliases_and_codex_account() {
         .unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("$HOME/.codexctl/central"));
-    assert!(stdout.contains("_codexctl_profiles"));
+    assert!(stdout.contains("codexctl complete-aliases"));
+    assert!(
+        stdout.contains("Pin this launch to one server account without switching other sessions]:ACCOUNT:_codexctl_profiles")
+            || stdout.contains("Pin this launch to one server account without switching other sessions.]:ACCOUNT:_codexctl_profiles"),
+        "expected codex --account to wire up _codexctl_profiles"
+    );
 }

@@ -284,6 +284,8 @@ enum Commands {
         /// Shell to generate completions for
         shell: Shell,
     },
+    #[command(hide = true)]
+    CompleteAliases,
     #[cfg(feature = "central-prototype")]
     #[command(hide = true)]
     #[command(group(ArgGroup::new("token_source").required(true).args(["connection", "active"])))]
@@ -328,7 +330,7 @@ fn main() {
     // exits while parsing help, version, and invalid commands, and shell
     // completion generation does not need the profile store.
     let needs_store = match &cli.command {
-        Commands::Completions { .. } => false,
+        Commands::Completions { .. } | Commands::CompleteAliases | Commands::Doctor { .. } => false,
         // Relay clients must not create keys or repair permissions before proof.
         #[cfg(feature = "central-prototype")]
         Commands::Relay { .. } => false,
@@ -541,6 +543,10 @@ fn main() {
             ref args,
         } => codex_command_outcome(commands::exec::run(account, args)).into_result(),
         Commands::Completions { shell } => commands::completions::run(shell),
+        Commands::CompleteAliases => {
+            commands::completions::print_aliases();
+            Ok(())
+        }
     };
 
     if let Err(e) = result {

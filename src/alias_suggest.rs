@@ -1,6 +1,7 @@
 //! Fuzzy alias suggestion ("did you mean...?") for typos and partial matches.
 
-/// Return up to 3 closest candidate aliases for `query` (prefix, substring, or edit distance <= 3).
+/// Return up to 3 closest candidate aliases for `query` (prefix, substring, or
+/// Damerau-Levenshtein edit distance scaled by length up to 3).
 pub fn suggest_aliases<'a>(
     query: &str,
     candidates: impl IntoIterator<Item = &'a str>,

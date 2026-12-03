@@ -50,32 +50,40 @@ pub fn run(json: bool) -> Result<()> {
 
     #[cfg(feature = "central-prototype")]
     if let Some(app_auth) = codexctl::central::native::app_auth_snapshot()? {
-        if json {
-            let doc = WhoamiJson {
-                mode: "app_auth",
-                alias: Some(app_auth.alias),
-                provider: Some("openai"),
-                email: None,
-                plan: None,
-                label: None,
-                token_expires_in_minutes: app_auth.token_expires_in_minutes,
-                last_refresh_ok: app_auth.last_ok,
-                last_refresh_detail: app_auth.last_detail,
-            };
-            println!("{}", serde_json::to_string_pretty(&doc)?);
-        } else {
-            let expiry = app_auth
-                .token_expires_in_minutes
-                .map(|m| format!(", token expires in {m} min"))
-                .unwrap_or_default();
-            println!("{} [app-auth] (openai provider{expiry})", app_auth.alias);
-            if app_auth.last_ok == Some(false)
-                && let Some(detail) = app_auth.last_detail.as_deref()
-            {
-                eprintln!("warning: last app-auth refresh failed: {detail}");
+        if app_auth.file_is_ours {
+            if json {
+                let doc = WhoamiJson {
+                    mode: "app_auth",
+                    alias: Some(app_auth.alias),
+                    provider: Some("openai"),
+                    email: None,
+                    plan: None,
+                    label: None,
+                    token_expires_in_minutes: app_auth.token_expires_in_minutes,
+                    last_refresh_ok: app_auth.last_ok,
+                    last_refresh_detail: app_auth.last_detail,
+                };
+                println!("{}", serde_json::to_string_pretty(&doc)?);
+            } else {
+                let expiry = app_auth
+                    .token_expires_in_minutes
+                    .map(|m| format!(", token expires in {m} min"))
+                    .unwrap_or_default();
+                println!("{} [app-auth] (openai provider{expiry})", app_auth.alias);
+                if app_auth.last_ok == Some(false)
+                    && let Some(detail) = app_auth.last_detail.as_deref()
+                {
+                    eprintln!("warning: last app-auth refresh failed: {detail}");
+                }
             }
+            return Ok(());
         }
-        return Ok(());
+        if !json {
+            eprintln!(
+                "warning: app-auth state for {} is stale (~/.codex/auth.json is {})",
+                app_auth.alias, app_auth.file_status
+            );
+        }
     }
 
     let active = profile::get_active()?;

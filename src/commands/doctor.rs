@@ -109,25 +109,55 @@ fn check_active_mode(paths: &config::Paths) -> CheckResult {
 
     #[cfg(feature = "central-prototype")]
     {
-        if let Ok(Some(alias)) = codexctl::central::native::active_alias() {
-            return CheckResult {
-                id: "active_mode",
-                label: "Active mode",
-                status: Severity::Ok,
-                detail: format!("account server (`codexctl-central`), active account `{alias}`"),
-                fix: None,
-            };
+        match codexctl::central::native::active_alias() {
+            Ok(Some(alias)) => {
+                return CheckResult {
+                    id: "active_mode",
+                    label: "Active mode",
+                    status: Severity::Ok,
+                    detail: format!(
+                        "account server (`codexctl-central`), active account `{alias}`"
+                    ),
+                    fix: None,
+                };
+            }
+            Ok(None) => {}
+            Err(error) => {
+                return CheckResult {
+                    id: "active_mode",
+                    label: "Active mode",
+                    status: Severity::Error,
+                    detail: format!("central provider configuration is broken: {error:#}"),
+                    fix: Some("Run `codexctl use <alias>` or `codexctl disconnect`".into()),
+                };
+            }
         }
         if let Ok(Some(app_auth)) = codexctl::central::native::app_auth_snapshot() {
+            let effective_provider = configured_provider.as_deref().unwrap_or("openai");
+            if app_auth.file_is_ours && effective_provider == "openai" {
+                return CheckResult {
+                    id: "active_mode",
+                    label: "Active mode",
+                    status: Severity::Ok,
+                    detail: format!(
+                        "desktop app-auth (`openai` provider), pinned to `{}`",
+                        app_auth.alias
+                    ),
+                    fix: None,
+                };
+            }
             return CheckResult {
                 id: "active_mode",
                 label: "Active mode",
-                status: Severity::Ok,
+                status: Severity::Warn,
                 detail: format!(
-                    "desktop app-auth (`openai` provider), pinned to `{}`",
-                    app_auth.alias
+                    "app-auth configured for `{}`, but provider is `{effective_provider}` and auth.json is {}",
+                    app_auth.alias, app_auth.file_status
                 ),
-                fix: None,
+                fix: Some(format!(
+                    "Run `codexctl app-auth enable --account {}` or `codexctl app-auth disable`",
+                    app_auth.alias
+                )),
             };
         }
     }
@@ -194,6 +224,18 @@ fn check_app_auth() -> Option<CheckResult> {
             )),
         });
     }
+    if snap.token_expires_in_minutes.is_some_and(|mins| mins <= 0) {
+        return Some(CheckResult {
+            id: "app_auth",
+            label: "Desktop app-auth",
+            status: Severity::Error,
+            detail: format!("account `{}`: cached token has expired", snap.alias),
+            fix: Some(format!(
+                "Run `codexctl app-auth refresh` or renew with `codexctl login {}`",
+                snap.alias
+            )),
+        });
+    }
     if snap.last_ok == Some(false) {
         let expiry = snap
             .token_expires_in_minutes
@@ -256,7 +298,7 @@ fn check_account_server() -> Option<CheckResult> {
             });
         }
     };
-    match codexctl::central::remote::catalog_accounts() {
+    match codexctl::central::remote::accounts() {
         Ok(Some(accounts)) => {
             let total = accounts.len();
             let unavailable: Vec<&str> = accounts
@@ -352,7 +394,18 @@ fn check_codex_state(paths: &config::Paths) -> CheckResult {
     }
     let sessions_dir = home.join("sessions");
     let has_sessions = sessions_dir.is_dir();
-    let sqlite_bytes = sqlite_total_bytes(&home);
+    let sqlite_bytes = match sqlite_total_bytes(&home) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return CheckResult {
+                id: "codex_state",
+                label: "Codex home",
+                status: Severity::Error,
+                detail: format!("cannot inspect {}: {error}", home.display()),
+                fix: Some(format!("Check permissions on {}", home.display())),
+            };
+        }
+    };
     let mb = sqlite_bytes as f64 / (1024.0 * 1024.0);
     let status = if sqlite_bytes > 2 * 1024 * 1024 * 1024 {
         Severity::Warn
@@ -375,26 +428,21 @@ fn check_codex_state(paths: &config::Paths) -> CheckResult {
     }
 }
 
-fn sqlite_total_bytes(home: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(home) else {
-        return 0;
-    };
-    entries
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            if name.contains(".sqlite") {
-                entry.metadata().ok().map(|m| m.len())
-            } else {
-                None
-            }
-        })
-        .sum()
+fn sqlite_total_bytes(home: &Path) -> std::io::Result<u64> {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(home)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|n| n.contains(".sqlite")) {
+            total = total.saturating_add(entry.metadata()?.len());
+        }
+    }
+    Ok(total)
 }
 
 fn render_human(checks: &[CheckResult]) {
-    let use_color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let use_color = std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     for check in checks {
         let glyph = match (check.status, use_color) {
             (Severity::Ok, true) => "\x1b[32m✔\x1b[0m",
