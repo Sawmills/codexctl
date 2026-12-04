@@ -223,8 +223,10 @@ for line in sys.stdin:
                 time.sleep(2)
         if routing_mode in ["owner-native-hold", "owner-native-hung-journal", "browser-verification-hold"]:
             mode_file = pathlib.Path(os.environ["CENTRAL_TEST_MODE_FILE"])
+            pid_tmp = mode_file.with_name(f"native-pid.{os.getpid()}.tmp")
+            pid_tmp.write_text(str(os.getpid()))
+            os.replace(pid_tmp, mode_file.with_name("native-pid"))
             mode_file.with_name("native-started").write_text("started")
-            mode_file.with_name("native-pid").write_text(str(os.getpid()))
             if routing_mode == "owner-native-hung-journal":
                 rotate()
             # Split a response across the deadline to exercise canceled reads.
