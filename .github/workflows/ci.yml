@@ -61,13 +61,13 @@ jobs:
         run: cargo clippy --locked --all-targets --features central-real-db-tests
 
   check-shards:
-    name: Check (${{ matrix.shard }}/4)
+    name: Check (${{ matrix.shard }}/6)
     # trunk-ignore(actionlint/runner-label): Existing Namespace profile
     runs-on: namespace-profile-sawmills-runner
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     services:
       postgres:
         image: postgres:16
@@ -105,7 +105,7 @@ jobs:
           save-if: ${{ matrix.shard == 1 }}
 
       - name: Test
-        run: cargo nextest run --locked --all-targets --features central-real-db-tests --partition hash:${{ matrix.shard }}/4 --test-threads 8 --no-fail-fast
+        run: cargo nextest run --locked --all-targets --features central-real-db-tests --partition hash:${{ matrix.shard }}/6 --no-fail-fast
 
   build-release:
     name: Build (release)
@@ -152,7 +152,7 @@ jobs:
         run: cargo clippy --locked --all-targets --no-default-features
 
       - name: Test
-        run: cargo nextest run --locked --all-targets --no-default-features --test-threads 8 --no-fail-fast
+        run: cargo nextest run --locked --all-targets --no-default-features --no-fail-fast
 
   check:
     name: Check

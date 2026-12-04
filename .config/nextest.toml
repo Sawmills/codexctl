@@ -1,8 +1,8 @@
 [test-groups.postgres]
 # Real-DB tests share one PostgreSQL server and run schema migrations under a
-# 100ms lock_timeout. Cap Postgres test concurrency so wide nextest runs do not
-# starve migrations while keeping non-DB tests parallel.
-max-threads = 3
+# 100ms lock_timeout. Cap Postgres test concurrency at 2 so parallel nextest
+# runs never contend on DDL locks while non-DB tests use all runner CPUs.
+max-threads = 2
 
 [[profile.default.overrides]]
 filter = 'binary(central_ha_startup_test) | binary(central_backfill_test) | test(postgres) | test(central::storage)'
