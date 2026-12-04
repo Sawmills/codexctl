@@ -96,6 +96,7 @@ pub struct RelayConfig {
     log: Log,
     central: Option<CentralReporter>,
     evidence_dir: Option<std::path::PathBuf>,
+    evidence_maintenance_interval: Duration,
     identity_root: std::path::PathBuf,
 }
 
@@ -120,6 +121,7 @@ impl RelayConfig {
             log: Arc::new(|line| eprintln!("{line}")),
             central: None,
             evidence_dir: None,
+            evidence_maintenance_interval: evidence::DEFAULT_MAINTENANCE_INTERVAL,
             identity_root: crate::config::default_paths()?.codexctl_dir(),
         })
     }
@@ -154,6 +156,13 @@ impl RelayConfig {
     /// Retain bounded, sanitized request evidence for seven UTC days.
     pub fn with_evidence_dir(mut self, directory: impl Into<std::path::PathBuf>) -> Self {
         self.evidence_dir = Some(directory.into());
+        self
+    }
+
+    /// Sets how often the background evidence worker prunes expired files
+    /// (default: 60 seconds; clamped to at least 10 milliseconds).
+    pub fn with_evidence_maintenance_interval(mut self, interval: Duration) -> Self {
+        self.evidence_maintenance_interval = interval;
         self
     }
 
@@ -360,7 +369,8 @@ pub async fn serve(
     } else {
         (None, None)
     };
-    let (evidence, evidence_worker) = evidence::Evidence::start(config.evidence_dir)?;
+    let (evidence, evidence_worker) =
+        evidence::Evidence::start(config.evidence_dir, config.evidence_maintenance_interval)?;
     let open_streams = Arc::new(AtomicU64::new(0));
     let _watchdog = watchdog::Watchdog::start(
         config.identity_root.join("relay/diag"),
@@ -2467,7 +2477,9 @@ mod tests {
             log: Arc::new(|_| {}),
             central_events: Some(sender),
             central_dropped: dropped.clone(),
-            evidence: evidence::Evidence::start(None).unwrap().0,
+            evidence: evidence::Evidence::start(None, evidence::DEFAULT_MAINTENANCE_INTERVAL)
+                .unwrap()
+                .0,
             outcomes: Outcomes::default(),
             terminal: Arc::default(),
         };
@@ -2525,7 +2537,9 @@ mod tests {
             log: Arc::new(move |line| sink.lock().expect("test log lock").push(line.to_owned())),
             central_events: None,
             central_dropped: Arc::default(),
-            evidence: evidence::Evidence::start(None).unwrap().0,
+            evidence: evidence::Evidence::start(None, evidence::DEFAULT_MAINTENANCE_INTERVAL)
+                .unwrap()
+                .0,
             outcomes: Outcomes::default(),
             terminal: Arc::default(),
         };
@@ -2557,7 +2571,9 @@ mod tests {
             log: Arc::new(|_| {}),
             central_events: None,
             central_dropped: Arc::default(),
-            evidence: evidence::Evidence::start(None).unwrap().0,
+            evidence: evidence::Evidence::start(None, evidence::DEFAULT_MAINTENANCE_INTERVAL)
+                .unwrap()
+                .0,
             outcomes: Outcomes::default(),
             terminal: Arc::default(),
         };
