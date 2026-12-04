@@ -43,8 +43,9 @@ mod loans;
 pub(in crate::central) use removal::{RemovalAction, RemovalResult, RemovalTarget};
 mod migration;
 
-#[cfg(test)]
-pub(in crate::central) mod test_support;
+#[cfg(any(test, feature = "central-real-db-tests"))]
+#[doc(hidden)]
+pub mod test_support;
 
 async fn bounded_db<T>(future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(DB_TIMEOUT, future)

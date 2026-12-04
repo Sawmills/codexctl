@@ -1,44 +1,11 @@
 //! Admission and child lifetime for ordinary HA storage preparation.
 
 use super::command;
-use std::{
-    fs::{File, OpenOptions, TryLockError},
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::Path;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
 static ADMISSION: Semaphore = Semaphore::const_new(1);
-
-fn cross_process_migration_lock_path() -> PathBuf {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in std::env::var("DATABASE_URL").unwrap_or_default().bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    std::env::temp_dir().join(format!("codexctl-pg-migrate-{hash:016x}.lock"))
-}
-
-async fn acquire_cross_process_migration_lock() -> File {
-    let path = cross_process_migration_lock_path();
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .unwrap_or_else(|error| panic!("open migration lock {}: {error}", path.display()));
-    loop {
-        match file.try_lock() {
-            Ok(()) => return file,
-            Err(TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(5)).await,
-            Err(TryLockError::Error(error)) => {
-                panic!("lock migration lock {}: {error}", path.display());
-            }
-        }
-    }
-}
 
 pub(super) async fn prepare(database: &str, state: &Path, key: &Path) {
     execute(vec![
@@ -105,7 +72,10 @@ pub(super) async fn confirm_legacy_owners_settled(
 async fn execute(commands: Vec<(&'static str, Command)>) -> Vec<std::process::Output> {
     // Admission does not consume the real CLI's operation budget.
     let _slot = ADMISSION.acquire().await.unwrap();
-    let _cross_process = acquire_cross_process_migration_lock().await;
+    let _cross_process =
+        codexctl::central::storage::test_support::acquire_cross_process_migration_lock()
+            .await
+            .unwrap();
     let mut outputs = Vec::with_capacity(commands.len());
     for (operation, mut command) in commands {
         let output = command.kill_on_drop(true).output().await.unwrap();
