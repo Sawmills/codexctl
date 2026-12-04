@@ -2266,3 +2266,213 @@ async fn capacity_success_reports_do_not_consume_stop_report_budget() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn catalog_needs_reconcile_tracks_shared_revision_and_safety_gates() {
+    let fixture = Fixture::new(Duration::from_secs(2)).await;
+    let owner_ref = fixture.broker.owners.read().await["fixture"].1.clone();
+    let mut owner = owner_ref.lock().await;
+    owner.vault.revision = 2;
+    owner.shared_revision = Some(2);
+    owner.routing_refused = false;
+
+    assert!(!catalog_needs_reconcile(&owner, None, false, false));
+    assert!(!catalog_needs_reconcile(&owner, Some(2), false, false));
+    assert!(!catalog_needs_reconcile(&owner, Some(3), true, false));
+    assert!(!catalog_needs_reconcile(&owner, Some(3), false, true));
+    assert!(catalog_needs_reconcile(&owner, Some(3), false, false));
+
+    // A replica fenced after a failed refresh still reconciles a peer renewal
+    // when it has a trusted shared_revision baseline.
+    owner.routing_refused = true;
+    assert!(catalog_needs_reconcile(&owner, Some(3), false, false));
+
+    // Startup quarantine (routing_refused with no shared_revision baseline) stays fenced.
+    owner.shared_revision = None;
+    assert!(!catalog_needs_reconcile(&owner, Some(3), false, false));
+
+    // Unpublished local advance: reconcile only if PostgreSQL advances past shared_revision.
+    owner.routing_refused = false;
+    owner.vault.revision = 4;
+    owner.shared_revision = Some(2);
+    assert!(!catalog_needs_reconcile(&owner, Some(2), false, false));
+    assert!(catalog_needs_reconcile(&owner, Some(3), false, false));
+    assert!(catalog_needs_reconcile(&owner, Some(4), false, false));
+
+    // A live child on this replica must never be reconciled by a catalog read.
+    let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/central_codex.py");
+    store::atomic_write(
+        &owner.state.join("catalog-fixture.json"),
+        &serde_json::to_vec(&json!({
+            "mode_file": fixture._root.path().join("mode"),
+            "refresh_counter": fixture._root.path().join("count"),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    store::atomic_write(&fixture._root.path().join("mode"), b"startup").unwrap();
+    store::atomic_write(&fixture._root.path().join("count"), b"0").unwrap();
+    owner.rpc = Some(Rpc::start(&binary, &owner.home).await.unwrap());
+    assert!(!catalog_needs_reconcile(&owner, Some(5), false, false));
+    if let Some(mut rpc) = owner.rpc.take() {
+        rpc.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(feature = "central-real-db-tests")]
+#[tokio::test]
+async fn postgres_catalog_reconciles_peer_renewal_and_rotation_without_spawning_owner() {
+    if std::env::var("DATABASE_URL").is_err() {
+        assert_ne!(
+            std::env::var("CI").ok().as_deref(),
+            Some("true"),
+            "DATABASE_URL required in CI"
+        );
+        return;
+    }
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let with_token_expiry = |auth: &Value, exp: i64, suffix: &str| {
+        let mut updated = auth.clone();
+        let payload = updated["tokens"]["access_token"]
+            .as_str()
+            .unwrap()
+            .split('.')
+            .nth(1)
+            .unwrap();
+        let mut claims: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        claims["exp"] = json!(exp);
+        claims["jti"] = json!(suffix);
+        updated["tokens"]["access_token"] = json!(format!(
+            "header.{}.",
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        ));
+        updated
+    };
+
+    let mut fixture = Fixture::with_expiry(Duration::from_secs(2), Some(1)).await;
+    let initial = CentralStore::from_mode(
+        StoreMode::Postgres,
+        &fixture.broker.state,
+        &fixture.broker.key,
+    )
+    .await
+    .unwrap();
+    let (central, control, schema) = initial.isolated_test_schema().await.unwrap();
+    fixture
+        .attach_refresh_store_using(central.clone(), "startup")
+        .await;
+    let id = account_key("test", "fixture");
+    {
+        let mut owners = fixture.broker.owners.write().await;
+        let owner = owners.remove("fixture").unwrap();
+        owners.insert(id.clone(), owner);
+    }
+    let owner_ref = fixture.broker.owners.read().await[&id].1.clone();
+    let base_record = {
+        let mut owner = owner_ref.lock().await;
+        if let Some(mut rpc) = owner.rpc.take() {
+            rpc.shutdown().await.unwrap();
+        }
+        owner.refresh_enabled = false;
+        owner.persist_shared_revision(1).unwrap();
+        owner.available = false;
+        owner.routing_refused = false;
+        Broker::owner_record(&owner).unwrap()
+    };
+
+    // 1. Baseline: no peer revision advance -> listing keeps owner unavailable with 0 usage fetches.
+    let baseline = fixture.list().await;
+    assert_eq!(baseline["available"], json!(false));
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
+
+    // 2. Peer commits revision 2 WITHOUT a completed login renewal -> credential updates,
+    //    but owner stays unavailable.
+    let mut rotated_record = base_record.clone();
+    rotated_record.revision = 2;
+    rotated_record.vault["revision"] = json!(2);
+    rotated_record.vault["auth"] =
+        with_token_expiry(&base_record.vault["auth"], 4_102_444_800, "v2-rot");
+    central.save_account(&rotated_record).await.unwrap();
+    let after_non_renewal = fixture.list().await;
+    assert_eq!(after_non_renewal["available"], json!(false));
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 0);
+    {
+        let owner = owner_ref.lock().await;
+        assert_eq!(owner.vault.revision, 2);
+        assert_eq!(owner.shared_revision, Some(2));
+        assert!(owner.rpc.is_none());
+    }
+
+    // 3. Peer commits revision 3 WITH a completed login renewal -> listing reconciles
+    //    from PostgreSQL, restores availability, and fetches fresh usage without spawning an owner.
+    let mut renewed_record = base_record.clone();
+    renewed_record.revision = 3;
+    renewed_record.vault["revision"] = json!(3);
+    renewed_record.vault["auth"] =
+        with_token_expiry(&base_record.vault["auth"], 4_102_444_800, "v3-renew");
+    central.save_account(&renewed_record).await.unwrap();
+    control
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.central_login_operations \
+                 (user_id, id, account_id, alias, device_id, phase, holder_id, expires_at, encrypted_payload, selected_reserved, completed_revision) \
+                 VALUES ('test', 'peer-renewal-1', $1, 'fixture', 'dev-1', 'completed', 'peer-replica', clock_timestamp() + interval '60 seconds', E'\\\\x00', false, 3)"
+            ),
+            &[&id],
+        )
+        .await
+        .unwrap();
+
+    let after_renewal = fixture.list().await;
+    assert_eq!(
+        (
+            after_renewal["available"].clone(),
+            after_renewal["usageStale"].clone(),
+        ),
+        (json!(true), json!(false)),
+        "listing on a non-renewal replica must reconcile a peer renewal"
+    );
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 1);
+    {
+        let owner = owner_ref.lock().await;
+        assert_eq!(owner.vault.revision, 3);
+        assert_eq!(owner.shared_revision, Some(3));
+        assert!(owner.available);
+        assert!(
+            owner.rpc.is_none() && !owner.refresh_enabled,
+            "catalog reconciliation must never spawn a refresh owner"
+        );
+    }
+
+    // 4. Healthy owner with locally expired token reconciles peer rotation at revision 4.
+    {
+        let mut owner = owner_ref.lock().await;
+        owner.vault.auth = with_token_expiry(&owner.vault.auth, 1, "v3-stale-local");
+    }
+    let mut rotated_healthy = base_record;
+    rotated_healthy.revision = 4;
+    rotated_healthy.vault["revision"] = json!(4);
+    rotated_healthy.vault["auth"] = with_token_expiry(
+        &rotated_healthy.vault["auth"],
+        4_102_444_800,
+        "v4-fresh-rot",
+    );
+    central.save_account(&rotated_healthy).await.unwrap();
+    let after_rotation = fixture.list().await;
+    assert_eq!(
+        (
+            after_rotation["available"].clone(),
+            after_rotation["usageStale"].clone(),
+            after_rotation["usageError"].clone(),
+        ),
+        (json!(true), json!(false), json!(null)),
+        "listing must reconcile peer token rotations instead of reporting access_expired"
+    );
+    assert_eq!(fixture.requests.load(Ordering::SeqCst), 2);
+
+    control
+        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
+        .await
+        .unwrap();
+}

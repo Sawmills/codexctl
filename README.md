@@ -1,53 +1,62 @@
+<div align="center">
+
 # codexctl
 
+**Multi-account manager, fleet usage monitor, and automatic recovery launcher for OpenAI Codex CLI.**
+
 [![CI](https://github.com/Sawmills/codexctl/actions/workflows/ci.yml/badge.svg)](https://github.com/Sawmills/codexctl/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Sawmills/codexctl)](https://github.com/Sawmills/codexctl/releases/latest)
+[![Release](https://img.shields.io/github/v/release/Sawmills/codexctl?label=release)](https://github.com/Sawmills/codexctl/releases/latest)
+[![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](Cargo.toml)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/Sawmills/codexctl/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**Multi-account manager, usage monitor, and recovery launcher for OpenAI Codex CLI.**
+Run multiple Codex accounts across laptops, remote machines, and the Codex desktop app without juggling `auth.json` files, hitting silent credit bills, or duplicating refresh tokens.
 
-Run multiple Codex accounts across laptops, remote workers, and the Codex desktop app without juggling `auth.json` files, hitting silent spend caps, or leaking refresh tokens across machines.
+[Install](#install) · [Quick Start](#quick-start) · [Workflows](#workflows) · [How It Works](#how-it-works) · [Commands](#command-reference) · [Docs](#documentation) · [Contributing](#contributing)
 
-```text
-❯ codexctl status
-┌──────────────┬────────┬───────────┬─────────────────────────────┬────────┬───────────────────────────┬────────┬───────────┐
-│ Account      ┆ Plan   ┆ Long used ┆ Window resets               ┆ Resets ┆ Credits                   ┆ State  ┆ Pace      │
-╞══════════════╪════════╪═══════════╪═════════════════════════════╪════════╪═══════════════════════════╪════════╪═══════════╡
-│ personal     ┆ pro    ┆ 12%       ┆ in 5d 14h (Mon Dec 07 18:00)┆ 2/0    ┆ 43,320 credits available  ┆ server ┆ -8 behind │
-│ work         ┆ promax ┆ 24%       ┆ in 5d 14h (Mon Dec 07 18:00)┆ -      ┆ 71,210 credits available  ┆ server ┆ +4 ahead  │
-│ backup       ┆ pro    ┆ 4%        ┆ in 6d 20h (Wed Dec 09 00:00)┆ -      ┆ 61,710 credits available  ┆ server ┆ -1 behind │
-│ Fleet        ┆        ┆           ┆                             ┆        ┆                           ┆        ┆ -2 behind │
-└──────────────┴────────┴───────────┴─────────────────────────────┴────────┴───────────────────────────┴────────┴───────────┘
-```
+</div>
 
 ---
 
+```text
+❯ codexctl status
+┌──────────┬────────┬───────────┬──────────────────────────────┬────────┬──────────────────────────┬────────┬───────────┐
+│ Account  ┆ Plan   ┆ Long used ┆ Window resets                ┆ Resets ┆ Credits                  ┆ State  ┆ Pace      │
+╞══════════╪════════╪═══════════╪══════════════════════════════╪════════╪══════════════════════════╪════════╪═══════════╡
+│ personal ┆ pro    ┆ 12%       ┆ in 5d 14h (Mon Dec 07 18:00) ┆ 2/0    ┆ 43,320 credits available ┆ server ┆ -8 behind │
+│ work     ┆ promax ┆ 24%       ┆ in 5d 14h (Mon Dec 07 18:00) ┆ -      ┆ 71,210 credits available ┆ server ┆ +4 ahead  │
+│ backup   ┆ pro    ┆ 4%        ┆ in 6d 20h (Wed Dec 09 00:00) ┆ -      ┆ 61,710 credits available ┆ server ┆ -1 behind │
+│ Fleet    ┆        ┆           ┆                              ┆        ┆                          ┆        ┆ -2 behind │
+└──────────┴────────┴───────────┴──────────────────────────────┴────────┴──────────────────────────┴────────┴───────────┘
+
+❯ codexctl doctor
+✔ Codex CLI: codex-cli 0.173.0
+✔ Active mode: account server (`codexctl-central` provider), active `work`
+✔ Account server: connected to https://codexctl.example.com (3/3 available)
+✔ Local profiles: 1 saved
+✔ Codex home: ~/.codex (SQLite state: 412.6 MiB, sessions: present)
+```
+
 ## Why `codexctl`
 
-- **Stay in flow past rate limits and spend caps.** Spreads new Codex sessions across least-loaded included accounts and automatically resumes interrupted sessions when a lane hits 429s or a spend cap.
-- **Keep refresh tokens on one owner.** Store credentials centrally on a private account server (with company SSO and short-lived token delivery) or locally in isolated profile homes — never duplicated across machines.
-- **No silent billing.** Usage-based accounts are never auto-selected during recovery. Credit billing (`--allow-billing`) and banked rate-limit resets (`--allow-resets`) require separate, explicit approval.
-- **Direct inference to OpenAI.** Prompts, code, and tool execution stay on your machine. Even in account-server mode, Codex sends inference requests directly to OpenAI.
-
-```mermaid
-flowchart LR
-    U[You / Codex CLI / Desktop App] -->|Short-lived access token| C[codexctl]
-    C <-->|Company SSO + device token| S[Account Server<br/>Encrypted Vault & Refresh Owner]
-    U <-->|Direct Responses API<br/>code & tools stay local| O[OpenAI]
-```
+- **Stay in flow past rate limits and spend caps.** Spreads new Codex launches across least-loaded included accounts and automatically resumes interrupted sessions when a lane hits 429s or a workspace spend cap.
+- **One refresh owner per account.** Keep OpenAI refresh tokens in a private account server (company SSO + short-lived access tokens) or in isolated local profile homes — never copied across machines.
+- **No silent billing.** Recovery never auto-selects usage-based accounts. Credit billing (`--allow-billing`) and banked resets (`--allow-resets`) require separate, explicit approval and fail closed in non-interactive shells.
+- **Direct inference, local code.** Prompts, source code, and tool execution stay on your machine. Even in account-server mode, Codex sends inference traffic straight to OpenAI.
+- **Built for daily terminal ergonomics.** Live `--watch` monitoring, fuzzy `switch` picker, `--json` output for scripts, typo suggestions on unknown aliases, offline tab completions, and one-command `doctor` diagnostics.
 
 ## Operating Modes
 
-Choose the mode that fits your setup — both work with the same CLI.
+Use the mode that matches your setup — both run through the same CLI and can coexist on one machine.
 
-| Capability                   | Account Server (Team / Multi-machine)                                                   | Local Profiles (Single machine)                                   |
-| ---------------------------- | --------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| Credential storage           | Encrypted server vault; refresh tokens stay off laptops                                 | Local `~/.codexctl/profiles/` store                               |
-| Authentication               | Company SSO (`codexctl connect`)                                                        | Direct browser/device login (`codexctl login --local`)            |
-| Switching accounts           | `codexctl use` updates the active pointer; unpinned running sessions refresh within 60s | Offline `~/.codex/auth.json` swap (no network call)               |
-| Per-session isolation        | `codexctl codex --account <alias>` (private connection)                                 | `codexctl exec --account <alias> -- <cmd>` (isolated `exec-home`) |
-| Desktop app ChatGPT features | `codexctl app-auth enable --account <alias>`                                            | Built-in `openai` provider                                        |
-| Teammate lending & web UI    | `codexctl loans` and browser dashboard                                                  | —                                                                 |
+| Capability                   | Account Server (Team / Multi-machine)                                                   | Local Profiles (Single machine)                                  |
+| ---------------------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Credential storage           | Encrypted account-server vault; refresh tokens stay off machines                        | Local `~/.codexctl/profiles/` store                              |
+| Sign-in & login renewal      | Company SSO (`codexctl connect`) + `codexctl login <alias>`                             | Isolated browser/device login (`codexctl login --local <alias>`) |
+| Switching accounts           | `codexctl use` updates the active pointer; unpinned running sessions refresh within 60s | Offline `~/.codex/auth.json` swap (zero network calls)           |
+| Per-session isolation        | `codexctl codex --account <alias>` (private connection)                                 | `codexctl exec --account <alias> -- <cmd>` (isolated exec home)  |
+| Desktop app ChatGPT features | `codexctl app-auth enable --account <alias>`                                            | Built-in `openai` provider                                       |
+| Teammate lending & web UI    | `codexctl loans` and browser dashboard                                                  | —                                                                |
 
 ---
 
@@ -59,9 +68,15 @@ Install [OpenAI Codex CLI](https://developers.openai.com/codex/cli) first, then 
 
 ```sh
 brew install Sawmills/tap/codexctl
+# Upgrade later:
+brew upgrade codexctl
 ```
 
+Homebrew installs the binary and shell completions automatically.
+
 ### Cargo (from source)
+
+Requires Rust `1.89+`:
 
 ```sh
 cargo install --git https://github.com/Sawmills/codexctl --locked
@@ -69,92 +84,109 @@ cargo install --git https://github.com/Sawmills/codexctl --locked
 
 ### Prebuilt Binaries
 
-Download archives with SHA-256 checksums for macOS (`arm64`, `x86_64`) and Linux (`arm64`, `x86_64`) from the [latest GitHub Release](https://github.com/Sawmills/codexctl/releases/latest).
+Download release archives and SHA-256 checksums for macOS (`arm64`, `x86_64`) and Linux (`arm64`, `x86_64`) from the [latest GitHub Release](https://github.com/Sawmills/codexctl/releases/latest).
 
-### Shell Completions
+<details>
+<summary>Manual shell completions (zsh, bash, fish)</summary>
 
-Homebrew installs completions automatically. For manual installs:
+Zsh and fish completions use an offline alias resolver covering local profiles, cached server accounts, and borrowed accounts:
 
 ```sh
-mkdir -p "${fpath[1]}" && codexctl completions zsh  > "${fpath[1]}/_codexctl"
+# zsh
+mkdir -p "${fpath[1]}" && codexctl completions zsh > "${fpath[1]}/_codexctl"
+
+# bash
 mkdir -p ~/.local/share/bash-completion/completions && codexctl completions bash > ~/.local/share/bash-completion/completions/codexctl
+
+# fish
 mkdir -p ~/.config/fish/completions && codexctl completions fish > ~/.config/fish/completions/codexctl.fish
 ```
+
+</details>
 
 ---
 
 ## Quick Start
 
-### With a Team Account Server
+### Team Account Server
 
-Ask your server operator for the HTTPS URL, enroll this machine with company SSO, and confirm the browser and terminal codes match:
+Get the HTTPS server URL from your operator, connect this machine with company SSO, and confirm the browser and terminal codes match:
 
 ```sh
 codexctl connect --server https://YOUR-SERVER
-codexctl status          # View accounts, weekly windows, resets, and fleet pace
-codexctl use             # Activate the best available included account
+codexctl doctor          # Verify Codex CLI, mode, server health, and local state
+codexctl status          # View server accounts, weekly windows, resets, and fleet pace
 codexctl codex           # Launch Codex on the least-loaded included account
 ```
 
-Add or renew a server account's OpenAI login with `codexctl login work`. To transfer existing local profiles onto the server, follow the [migration guide](docs/central-server.md#transfer-existing-accounts) after stopping all previous credential owners.
+Add a server account or run a login renewal with `codexctl login work`. To migrate existing local profiles onto the server, stop all existing refresh owners first and follow the [migration guide](docs/central-server.md#transfer-existing-accounts).
 
-### Local Only (Single Machine)
+### Local Profiles (Single Machine)
 
 ```sh
-codexctl login work                        # Log in via an isolated login home
-codexctl login personal                    # Add a second profile
-codexctl status                            # Inspect rate-limit windows across profiles
-codexctl use work                          # Offline swap of ~/.codex/auth.json
-codexctl codex                             # Launch Codex with spend-cap recovery
+codexctl login work      # Sign in via an isolated login home
+codexctl login personal  # Add a second profile
+codexctl status          # Inspect rate-limit windows across profiles
+codexctl switch          # Fuzzy-pick an account (or: codexctl use work)
+codexctl codex           # Launch Codex with automatic spend-cap recovery
 ```
 
 ---
 
-## Core Workflows
+## Workflows
 
 ### Launch, Pin, and Recover Sessions
 
 ```sh
-codexctl codex                                        # Auto-select least-loaded included account
-codexctl codex -- "implement the parser"              # Forward arguments directly to codex
-codexctl codex --account work                         # Pin one session without switching other sessions
-codexctl codex --account work resume SESSION_ID       # Resume a codexctl-central session on work
-codexctl codex --account work fork SESSION_ID         # Fork an openai/desktop-app session onto work
+codexctl codex                                    # Auto-select least-loaded included account
+codexctl codex -- "implement the parser"          # Forward arguments directly to codex
+codexctl codex --account work                     # Pin one session without moving other sessions
+codexctl codex --account work resume SESSION_ID   # Resume a codexctl-central session on work
+codexctl codex --account work fork SESSION_ID     # Fork an openai/desktop-app session onto work
+codexctl switch                                   # Interactive fuzzy picker (server + local)
 ```
 
-> **Note on Codex `>= 0.171` and `resume` vs `fork`:** Modern Codex refuses to change a thread's saved `model_provider` during `resume`. To continue an `openai` session (for example, a pre-migration rollout or a thread started in the Codex desktop app under `app-auth`) on a server account, use `fork` — `codexctl` checks the rollout before launch and prints the exact `fork` command if the providers differ. In central mode without `app-auth`, you can also rewrite saved rollouts in place with `codexctl session-provider rewrite`.
+> [!NOTE]
+> **Codex `>= 0.171` and `resume` vs `fork`:** Modern Codex refuses to change a thread's saved `model_provider` during `resume`. To continue an `openai` session (such as a pre-migration rollout or a thread created in the Codex desktop app under `app-auth`) on a server account, use `fork` — `codexctl` checks the rollout before launching and prints the exact `fork` command when providers differ. In account-server mode without `app-auth`, you can also rewrite saved rollouts in place with `codexctl session-provider rewrite`.
 
-See [Launching and Recovery](docs/launching.md) for load-balanced account selection, 429/spend-cap recovery, and billing flags.
+See [Launching & Recovery](docs/launching.md) for load balancing, 429 and spend-cap failover, and billing policies.
 
 ### Pin the Codex Desktop App (`app-auth`)
 
-The `codexctl-central` provider keeps refresh tokens off disk, which hides ChatGPT desktop features (apps, Meetings, web search). On a Mac running the Codex desktop app, `app-auth` supplies a server account through Codex's built-in `openai` provider using short-lived `chatgptAuthTokens` refreshed by a background launchd agent:
+The `codexctl-central` provider keeps refresh tokens off disk, which hides ChatGPT desktop features (apps, Meetings, web search). On macOS, `app-auth` supplies a server account through Codex's built-in `openai` provider using short-lived `chatgptAuthTokens` refreshed by a background launchd agent:
 
 ```sh
 codexctl app-auth enable --account work --allow-billing
-# If your Codex version is newer than the tested allowlist, add --allow-codex-version:
+# If your Codex version is newer than the tested allowlist:
 codexctl app-auth enable --account work --allow-billing --allow-codex-version
+
 codexctl app-auth status
+codexctl whoami          # Shows active app-auth alias, provider, and token lifetime
 codexctl app-auth disable
 ```
 
-See [Pin the Codex Desktop App](docs/central-server.md#pin-the-codex-desktop-app) for version checks and safety rules.
+See [Pin the Codex Desktop App](docs/central-server.md#pin-the-codex-desktop-app) for allowlist checks and safety rules.
 
-### Monitor Usage, Rate Limits, and Shell Prompts
+### Monitor Usage, Prompts, and Health
 
 ```sh
-codexctl status               # Usage windows, resets, credits, state, and fleet pace
-codexctl status --watch       # Live-refreshing terminal fleet view (default 15s)
-codexctl status --json        # Stable machine-readable JSON for scripts
-codexctl rate --minutes 10    # Per-account response and 429 counts from local Codex logs
-codexctl statusline           # Compact cached active-account usage for shell/tmux prompts
-codexctl whoami --json        # Current active account (server, app-auth, or local)
-codexctl doctor               # Diagnose Codex CLI, mode, app-auth, server, and state
+codexctl status             # Weekly windows, resets, credits, state, and fleet pace
+codexctl status --watch     # Live-refreshing terminal dashboard (default 15s)
+codexctl status --json      # Stable JSON output for scripts and dashboards
+codexctl rate --minutes 10  # Per-account responses and 429 counts from local Codex logs
+codexctl doctor --json      # Structured diagnostics for CLI, mode, app-auth, and server
+codexctl whoami --json      # Current active account (server, app-auth, or local)
+codexctl statusline         # Offline cached usage for tmux, Starship, zsh, or HerdR
 ```
 
-- [Status table columns](docs/status.md)
-- [JSON schema](docs/status-json.md)
-- [Terminal status bar integration](docs/statusline.md)
+Add `codexctl statusline` to tmux (`~/.tmux.conf`) or Starship (`~/.config/starship.toml`) for low-latency offline prompt usage (`work 76% wk · 5d14h`):
+
+```tmux
+set -g status-interval 15
+set -g status-right '#(codexctl statusline)'
+```
+
+See [Status & Pace](docs/status.md), [JSON Schema](docs/status-json.md), and [Terminal Status Bars](docs/statusline.md).
 
 ### Banked Rate-Limit Resets
 
@@ -165,7 +197,7 @@ codexctl reset work             # Alias for redeeming the soonest-expiring reset
 codexctl resets --claim         # Claim resets about to lapse on exhausted accounts
 ```
 
-Banked resets are only redeemed when an account has an exhausted window, spending the qualifying reset closest to expiry by default (local `codexctl reset --credit <ID>` can target a specific credit). Explicit account selection (`use`, `switch`, `--account`) never redeems a reset. See [Banked Resets](docs/resets.md).
+Banked resets are only redeemed when an account has an exhausted window, spending the qualifying reset closest to expiry by default (local `codexctl reset --credit <ID>` targets a specific credit). Explicit account selection (`use`, `switch`, `--account`) never redeems a reset. See [Banked Resets](docs/resets.md).
 
 ### Lend Server Accounts to Teammates
 
@@ -176,42 +208,79 @@ codexctl loans end <LOAN_ID>
 codexctl loans audit
 ```
 
-Borrowed accounts automatically back off so the lender's lanes come first.
+Borrowed accounts automatically back off so the lender's lanes always take priority. See [Lend a Server Account](docs/central-server.md#lend-a-server-account).
 
 ### Local Profiles, Pinned Commands, and State Maintenance
 
 ```sh
-codexctl login --local work                     # Save a local profile (even when connected to a server)
-codexctl switch                                 # Interactive fuzzy account picker
-codexctl exec --account work -- codex           # Run one command with a pinned ~/.codexctl/exec-homes/work
-codexctl state cap --max-bytes 21474836480      # Dry-run report of local ~/.codex SQLite/rollout size
+codexctl login --local work                     # Save a profile locally (even when connected)
+codexctl exec --account work -- codex           # Run with pinned ~/.codexctl/exec-homes/work
+codexctl state cap --max-bytes 21474836480      # Dry-run report of ~/.codex SQLite & rollouts
+codexctl state cap --max-bytes 21474836480 --apply
 ```
 
-`codexctl state cap --max-bytes 21474836480 --apply` compresses cold rollouts safely and indexes them so `codexctl codex resume` and `codexctl codex fork` restore them automatically before launching Codex. See [Local Profiles](docs/local-profiles.md) and [Cap Local Codex State](docs/launching.md#cap-local-codex-state).
+`state cap --apply` checkpoints idle SQLite databases and compresses cold rollouts into an indexed archive. `codexctl codex resume`, `codexctl codex fork`, and `codexctl exec` restore archived sessions automatically before launching Codex. See [Local Profiles](docs/local-profiles.md) and [Cap Local Codex State](docs/launching.md#cap-local-codex-state).
 
 ---
 
-## Safety & Billing Guarantees
+## How It Works
 
-- **Composite account identity.** Accounts are identified by workspace and login together — never by alias alone, and never overwriting credentials without positive identity agreement.
-- **Strict billing boundaries.** Recovery never auto-selects usage-based accounts. Non-interactive switches that may bill credits fail closed unless `--allow-billing` is explicitly passed.
+```mermaid
+flowchart LR
+    CLI["Codex CLI"] -->|"Short-lived token"| CTL["codexctl"]
+    APP["Codex Desktop App (app-auth)"] -->|"chatgptAuthTokens"| CTL
+    CTL <-->|"Company SSO + device token"| SRV["Account Server (Encrypted Vault & Single Refresh Owner)"]
+    SRV <-->|"Multi-replica state & leases"| PG["PostgreSQL (Optional HA)"]
+    CLI <-->|"Direct Responses API (code & tools stay local)"| OAI["OpenAI"]
+    APP <-->|"Direct Responses API"| OAI
+```
+
+### Safety & Billing Guarantees
+
+- **Composite account identity.** Accounts are matched by workspace and login together — never by alias alone, and stored credentials are never overwritten without positive identity agreement.
+- **Strict billing boundaries.** Recovery never auto-selects usage-based accounts. Non-interactive operations that may draw credits fail closed unless `--allow-billing` is passed explicitly.
 - **Separate reset approval.** `--allow-billing` never implies `--allow-resets`.
-- **Non-destructive isolation.** Local `use` never contacts OpenAI. `exec` never modifies `~/.codex/auth.json` or the active account pointer. Pinned `--account` launches never move other running sessions.
+- **Non-destructive isolation.** Local `use` never contacts OpenAI. `exec` never touches `~/.codex/auth.json` or the active account pointer. Pinned `--account` launches never move other running sessions.
+
+---
+
+## Troubleshooting
+
+- **Something looks off with auth, mode, or server state?** Run `codexctl doctor` first — it inspects the Codex binary, active mode, `app-auth` refresh health, server account availability, local profiles, and `~/.codex` state size, and prints concrete `fix:` steps.
+- **Codex desktop app stuck on startup or 401/432 errors?** Check `codexctl app-auth status`. If the pinned account needs a login renewal, run `codexctl login <alias>` followed by `codexctl app-auth refresh` (or switch accounts with `codexctl app-auth enable --account <alias>`) and restart the desktop app.
+- **`Cannot change this thread's model provider` when resuming?** On Codex `>= 0.171`, switch `resume` to `fork` (`codexctl codex --account <alias> fork <SESSION_ID>`), or rewrite rollouts with `codexctl session-provider rewrite` if you are not using `app-auth`.
+- **Unattended scripts or CI jobs failing on prompts?** Pass `--allow-billing` and/or `--allow-resets` explicitly where intended, and use `--json` on `status`, `whoami`, `doctor`, and `rate` for stable machine parsing.
+- **Mistyped an alias?** `codexctl` suggests the closest matching aliases automatically; run `codexctl list` to see all server accounts and local profiles.
+
+<details>
+<summary>Local paths and environment variables</summary>
+
+| Path / Variable                   | Purpose                                                                       |
+| --------------------------------- | ----------------------------------------------------------------------------- |
+| `~/.codexctl/profiles/`           | Saved local profiles and metadata                                             |
+| `~/.codexctl/login-homes/<alias>` | Isolated `CODEX_HOME` used during local `codexctl login`                      |
+| `~/.codexctl/exec-homes/<alias>`  | Isolated `CODEX_HOME` for `codexctl exec --account <alias>`                   |
+| `~/.codexctl/statusline.json`     | Local credential-free usage cache read by `codexctl statusline`               |
+| `CODEX_HOME`                      | Inherited Codex home; `codexctl exec` refuses to overwrite it silently        |
+| `CODEXCTL_PINNED_ALIAS`           | Exported to pinned children so recovery excludes the already-selected account |
+| `CODEXCTL_SELECT`                 | Optional reset-aware selection policy override for `use`                      |
+| `NO_COLOR`                        | Any non-empty value disables ANSI styling in `status` and `doctor`            |
+
+</details>
 
 ---
 
 ## Command Reference
 
-| Group                   | Commands                                                                                        |
-| ----------------------- | ----------------------------------------------------------------------------------------------- |
-| **Server & SSO**        | `connect`, `disconnect`, `migrate`, `devices`, `app-auth`, `loans`, `relay`, `session-provider` |
-| **Launching**           | `codex` (auto-select, recovery, `--account`), `exec` (local pinned home)                        |
-| **Switching**           | `use`, `switch`, `whoami`, `list`, `label`, `rename`, `remove`                                  |
-| **Auth & Profiles**     | `login`, `save`                                                                                 |
-| **Usage & Diagnostics** | `status` (`--watch`, `--json`), `doctor`, `statusline`, `rate`, `resets`, `reset`               |
-| **Maintenance**         | `state cap`, `completions`                                                                      |
+| Group                   | Commands                                                                                           |
+| ----------------------- | -------------------------------------------------------------------------------------------------- |
+| **Daily & Launching**   | `codex`, `status` (`--watch`, `--json`), `use`, `switch`, `whoami` (`--json`), `doctor` (`--json`) |
+| **Accounts & Profiles** | `list`, `login`, `save`, `rename`, `label`, `remove`                                               |
+| **Resets & Lending**    | `resets`, `reset`, `loans`                                                                         |
+| **Server & Desktop**    | `connect`, `disconnect`, `migrate`, `devices`, `app-auth`, `session-provider`, `relay`             |
+| **Metrics & Tooling**   | `rate`, `statusline`, `state cap`, `exec`, `completions`                                           |
 
-Run `codexctl --help` or `codexctl <command> --help` for full syntax and flags.
+Run `codexctl --help` or `codexctl <command> --help` for full usage and flags.
 
 ---
 
@@ -219,17 +288,29 @@ Run `codexctl --help` or `codexctl <command> --help` for full syntax and flags.
 
 | Guide                                          | Covers                                                                                          |
 | ---------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| [Account Server Guide](docs/central-server.md) | Enrollment, migration, `app-auth`, `session-provider`, server administration                    |
-| [Launching & Recovery](docs/launching.md)      | Automatic selection, 429/spend-cap recovery, `--account` pinning, `state cap`                   |
+| [Account Server Guide](docs/central-server.md) | Enrollment, migration, `app-auth`, lending, `session-provider`, server administration           |
+| [Launching & Recovery](docs/launching.md)      | Load-balanced selection, 429/spend-cap recovery, `--account` pinning, `state cap`               |
 | [Local Profiles](docs/local-profiles.md)       | Single-machine workflows, labels, identity checks, daemon restarts, `exec`                      |
-| [Status & Pace](docs/status.md)                | Table columns, fleet pace, [JSON output](docs/status-json.md), [statusline](docs/statusline.md) |
+| [Status & Pace](docs/status.md)                | Table columns, fleet pace, [JSON schema](docs/status-json.md), [statusline](docs/statusline.md) |
 | [Banked Resets](docs/resets.md)                | Eligibility, expiry order, redemption flags                                                     |
 | [Loopback Relay](docs/relay.md)                | Capacity-stop detection and retry advice for Codex lanes                                        |
-| [Web Dashboard](docs/web-dashboard.md)         | Browser account overview and self-service operations                                            |
+| [Web Dashboard](docs/web-dashboard.md)         | Browser overview and self-service operations                                                    |
 | [High Availability](docs/central-ha.md)        | PostgreSQL-backed HA account server deployment                                                  |
 | [Glossary](GLOSSARY.md) & [ADRs](docs/adr/)    | Domain terminology, architecture decisions, and [coding standards](CODING_STANDARDS.md)         |
 
 ---
+
+## Contributing
+
+Contributions are welcome. Before opening a pull request, read [GLOSSARY.md](GLOSSARY.md) for domain terms and [CODING_STANDARDS.md](CODING_STANDARDS.md) for code review standards, then verify locally:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets
+cargo test --all-targets
+```
+
+Release history lives in [docs/releases/](docs/releases/).
 
 ## License
 

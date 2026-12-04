@@ -1205,6 +1205,16 @@ async fn reconcile_owner_from_central(
             return Err(broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"));
         }
     }
+    // The old child may have cached the spent refresh token. Stop it before
+    // replacing local vault/auth files so a shutdown failure cannot leave a
+    // half-applied vault alongside a live child.
+    if let Some(rpc) = owner.rpc.as_mut() {
+        rpc.shutdown()
+            .await
+            .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?;
+    }
+    owner.rpc = None;
+    owner.refresh_enabled = false;
     vault::save(&owner.state, &owner.key, &committed)
         .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed"))?;
     store::atomic_write(
@@ -1215,15 +1225,6 @@ async fn reconcile_owner_from_central(
     .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed"))?;
     owner.vault = committed;
     owner.vault.revision = record.revision;
-    // The old child may have cached the spent refresh token. Stop it and let the
-    // next lease holder relaunch from the committed vault.
-    if let Some(rpc) = owner.rpc.as_mut() {
-        rpc.shutdown()
-            .await
-            .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?;
-    }
-    owner.rpc = None;
-    owner.refresh_enabled = false;
     // A retained settlement callback belongs to the preceding credential state.
     owner.recovery_generation = owner.recovery_generation.wrapping_add(1);
     if renewed {
@@ -1414,6 +1415,25 @@ async fn accounts(State(broker): State<Broker>, headers: HeaderMap) -> Result<Re
     Ok(([("cache-control", "no-store")], Json(result)).into_response())
 }
 
+fn catalog_needs_reconcile(
+    owner: &Owner,
+    committed_revision: Option<i64>,
+    read_only: bool,
+    stopping: bool,
+) -> bool {
+    let Some(committed_revision) = committed_revision else {
+        return false;
+    };
+    if read_only || stopping || owner.rpc.is_some() {
+        return false;
+    }
+    if owner.routing_refused && owner.shared_revision.is_none() {
+        return false;
+    }
+    let local_shared = owner.shared_revision.unwrap_or(owner.vault.revision);
+    committed_revision > owner.vault.revision || committed_revision > local_shared
+}
+
 pub(super) async fn account_catalog(
     broker: &Broker,
     user: &str,
@@ -1478,6 +1498,7 @@ pub(super) async fn account_catalog(
     }
     // Borrowed entries count too: a borrower with no owned account can still
     // list a healthy loan while an unrelated account awaits recovery.
+    let mut shared_revisions = BTreeMap::<String, i64>::new();
     if let Some(central) = broker
         .central
         .as_ref()
@@ -1493,23 +1514,31 @@ pub(super) async fn account_catalog(
             .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed"))?;
         let mut active = Vec::with_capacity(owners.len());
         for entry in owners {
-            if matches!(
-                states.get(&entry.0),
-                Some(super::storage::AccountState::Removed)
-            ) {
-                if let Ok(mut held) = entry.1.try_lock()
-                    && stop_removed_owner(&mut held).await.is_err()
-                {
-                    // Keep the evidence and retry stopping on later requests,
-                    // but never hide unrelated accounts behind this failure.
-                    broker.record_failure(
-                        "catalog_owner_unavailable",
-                        "catalog_removed_stop",
-                        StatusCode::SERVICE_UNAVAILABLE,
-                    );
+            match states.get(&entry.0) {
+                Some(super::storage::AccountState::Removed) => {
+                    if let Ok(mut held) = entry.1.try_lock()
+                        && stop_removed_owner(&mut held).await.is_err()
+                    {
+                        // Keep the evidence and retry stopping on later requests,
+                        // but never hide unrelated accounts behind this failure.
+                        broker.record_failure(
+                            "catalog_owner_unavailable",
+                            "catalog_removed_stop",
+                            StatusCode::SERVICE_UNAVAILABLE,
+                        );
+                    }
                 }
-            } else {
-                active.push(entry);
+                Some(super::storage::AccountState::Active(revision)) => {
+                    // Only pure PostgreSQL mode runs multi-replica HA with shared
+                    // renewal proof; keep Dual mode on its existing token-path sync.
+                    if central.mode() == super::storage::StoreMode::Postgres {
+                        shared_revisions.insert(entry.0.clone(), *revision);
+                    }
+                    active.push(entry);
+                }
+                Some(super::storage::AccountState::Missing) | None => {
+                    active.push(entry);
+                }
             }
         }
         owners = active;
@@ -1527,13 +1556,34 @@ pub(super) async fn account_catalog(
             } else {
                 freshness
             };
+        let shared_revision = shared_revisions.get(&key).copied();
         let broker = broker.clone();
         let user = user.clone();
         tokio::spawn(async move {
-            // Copy only the access credential. Listing never snapshots, refreshes,
-            // persists, or changes the credential owner's availability.
-            let (mut summary, revision, access, seed, account) = {
-                let owner = owner.lock().await;
+            // Reconcile committed shared credentials when another replica has
+            // advanced this account's revision (for example after login renewal
+            // or token rotation). Listing still never spawns a refresh owner,
+            // acquires a refresh lease, or contacts OpenAI's token endpoint.
+            let (mut summary, revision, access, seed, account, reconcile_failed) = {
+                let mut owner = owner.lock().await;
+                let mut reconcile_error = None;
+                if catalog_needs_reconcile(
+                    &owner,
+                    shared_revision,
+                    broker.read_only,
+                    broker.stopping.load(Ordering::Acquire),
+                ) && (!owner.home.try_exists().unwrap_or(true)
+                    || previous_owner_exited(&owner.home).is_ok())
+                {
+                    match reconcile_owner_from_central(&broker, &mut owner, &key).await {
+                        Ok(_) => {}
+                        Err(error) if error.reason == "account_removed" => return None,
+                        Err(error) => {
+                            broker.record_failure(error.reason, "catalog_reconcile", error.status);
+                            reconcile_error = Some(error.reason);
+                        }
+                    }
+                }
                 let revision = vault::digest(owner.vault.auth.to_string().as_bytes());
                 let seed = owner
                     .limits_observed
@@ -1542,43 +1592,63 @@ pub(super) async fn account_catalog(
                     .and_then(|(at, _)| {
                         Some((super::server::usage(owner.limits.as_ref()?).ok()?, *at))
                     });
+                let mut summary = account_summary(&owner);
+                if let Some(reason) = reconcile_error {
+                    summary.available = false;
+                    summary.usage_stale = true;
+                    summary.usage_error = Some(reason.into());
+                    summary.usage_age_seconds = None;
+                    summary.statusline_usage = None;
+                    summary.primary_used = None;
+                    summary.secondary_used = None;
+                    summary.primary_window_seconds = None;
+                    summary.secondary_window_seconds = None;
+                    summary.primary_resets_at = None;
+                    summary.resets_at = None;
+                    summary.usage_score = None;
+                    summary.billing_class = api::BillingClass::Unknown;
+                    summary.credits = None;
+                }
                 (
-                    account_summary(&owner),
+                    summary,
                     revision,
                     vault::token(&owner.vault.auth).ok().map(str::to_owned),
                     seed,
                     account_key(&owner.vault.user, &owner.vault.alias),
+                    reconcile_error.is_some(),
                 )
             };
-            let failure = broker
-                .catalog
-                .read(
-                    &key,
-                    &revision,
-                    access.as_deref(),
-                    seed,
-                    &mut summary,
-                    freshness,
-                )
-                .await;
-            if let Some(reason) = failure {
-                broker.record_failure(reason, "catalog_usage", StatusCode::SERVICE_UNAVAILABLE);
+            if !reconcile_failed {
+                let failure = broker
+                    .catalog
+                    .read(
+                        &key,
+                        &revision,
+                        access.as_deref(),
+                        seed,
+                        &mut summary,
+                        freshness,
+                    )
+                    .await;
+                if let Some(reason) = failure {
+                    broker.record_failure(reason, "catalog_usage", StatusCode::SERVICE_UNAVAILABLE);
+                }
+                // Renewal or a token request may have changed the credential while
+                // the independent usage request was in flight. Do not publish its evidence.
+                let current = owner.lock().await;
+                summary.available = current.selectable();
+                if vault::digest(current.vault.auth.to_string().as_bytes()) != revision {
+                    summary.usage_stale = true;
+                    summary.usage_error = Some("credentials_changed".into());
+                }
+                if summary.usage_stale {
+                    summary.statusline_usage = None;
+                    summary.billing_class = api::BillingClass::Unknown;
+                    summary.credits = None;
+                    summary.usage_score = None;
+                }
+                drop(current);
             }
-            // Renewal or a token request may have changed the credential while
-            // the independent usage request was in flight. Do not publish its evidence.
-            let current = owner.lock().await;
-            summary.available = current.selectable();
-            if vault::digest(current.vault.auth.to_string().as_bytes()) != revision {
-                summary.usage_stale = true;
-                summary.usage_error = Some("credentials_changed".into());
-            }
-            if summary.usage_stale {
-                summary.statusline_usage = None;
-                summary.billing_class = api::BillingClass::Unknown;
-                summary.credits = None;
-                summary.usage_score = None;
-            }
-            drop(current);
             summary.live_sessions = Some(broker.activity.live_sessions(&account, 10 * 60));
             if let Some(central) = broker.central.as_ref()
                 && central.mode() != super::storage::StoreMode::File
@@ -1635,14 +1705,16 @@ pub(super) async fn account_catalog(
                     paused: paused.map(str::to_owned),
                 });
             }
-            summary
+            Some(summary)
         })
     });
     let mut result = Vec::new();
     for task in futures::future::join_all(tasks).await {
-        result.push(
-            task.map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "catalog_task_failed"))?,
-        );
+        if let Some(summary) =
+            task.map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "catalog_task_failed"))?
+        {
+            result.push(summary);
+        }
     }
     result.sort_by(|a, b| a.alias.cmp(&b.alias));
     Ok(result)
