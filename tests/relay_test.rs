@@ -1934,14 +1934,18 @@ async fn after_output_capacity_starts_a_new_budget_after_a_long_idle_gap() {
     ];
     let h = harness_with(
         vec![Scripted::Sse(frames.clone()), Scripted::Sse(frames.clone())],
-        |config| config.with_budgets(Duration::ZERO, Duration::from_secs(2)),
+        |config| {
+            config
+                .with_budgets(Duration::ZERO, Duration::from_secs(2))
+                .with_idle_reset(Duration::from_millis(500))
+        },
     )
     .await;
     let first = h.post("long-idle-gap").await.text().await.unwrap();
     assert!(failed_event(&first)["response"]["error"]["headers"]["retry-after"].is_string());
-    // The client follows the advice, so a gap beyond that delay plus the
-    // ordinary 120-second idle window belongs to a new turn.
-    tokio::time::sleep(Duration::from_secs(123)).await;
+    // The client follows the advice (<= 2s), so a gap beyond that delay plus
+    // the configured idle window belongs to a new turn.
+    tokio::time::sleep(Duration::from_secs(3)).await;
     let resumed = h.post("long-idle-gap").await.text().await.unwrap();
     assert!(failed_event(&resumed)["response"]["error"]["headers"]["retry-after"].is_string());
     let metrics = h.metrics().await;
@@ -1957,7 +1961,11 @@ async fn non_responses_rate_streak_starts_a_new_budget_after_an_idle_gap() {
             Scripted::Status(429, vec![], RATE_429.into()),
             Scripted::Status(429, vec![], RATE_429.into()),
         ],
-        |config| config.with_budgets(Duration::from_secs(2), Duration::ZERO),
+        |config| {
+            config
+                .with_budgets(Duration::from_secs(2), Duration::ZERO)
+                .with_idle_reset(Duration::from_millis(500))
+        },
     )
     .await;
     let url = format!("{}/backend-api/codex/other", h.relay_url);
@@ -1971,7 +1979,7 @@ async fn non_responses_rate_streak_starts_a_new_budget_after_an_idle_gap() {
         .unwrap();
     assert_eq!(first.status(), 429);
     assert!(first.headers().contains_key("retry-after"));
-    tokio::time::sleep(Duration::from_secs(123)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     let resumed = h
         .client
         .post(&url)
@@ -2144,7 +2152,11 @@ async fn an_open_get_does_not_keep_a_post_retry_streak_alive() {
             Scripted::Gated(vec![CREATED.into(), COMPLETED.into()], rx, closed),
             Scripted::Sse(frames),
         ],
-        |config| config.with_budgets(Duration::from_secs(180), Duration::from_secs(2)),
+        |config| {
+            config
+                .with_budgets(Duration::from_secs(180), Duration::from_secs(2))
+                .with_idle_reset(Duration::from_millis(500))
+        },
     )
     .await;
     let first = h.post("post-only-budget").await.text().await.unwrap();
@@ -2158,7 +2170,7 @@ async fn an_open_get_does_not_keep_a_post_retry_streak_alive() {
         .unwrap()
         .bytes_stream();
     assert_eq!(metadata.next().await.unwrap().unwrap(), CREATED);
-    tokio::time::sleep(Duration::from_secs(123)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     let resumed = h.post("post-only-budget").await.text().await.unwrap();
     drop(metadata);
     tokio::time::timeout(Duration::from_secs(2), closed_rx)
@@ -2188,7 +2200,11 @@ async fn partial_output_does_not_reset_the_overload_budget() {
             Scripted::Sse(frames.clone()),
             Scripted::Sse(frames.clone()),
         ],
-        |config| config.with_budgets(Duration::from_secs(180), Duration::from_secs(2)),
+        |config| {
+            config
+                .with_budgets(Duration::from_secs(180), Duration::from_secs(2))
+                .with_idle_reset(Duration::from_millis(500))
+        },
     )
     .await;
     let first = h.post("same-turn-budget").await.text().await.unwrap();
@@ -2199,7 +2215,7 @@ async fn partial_output_does_not_reset_the_overload_budget() {
     reply.extend_from_slice(&stream.next().await.unwrap().unwrap());
     // The retry arrived promptly and is still streaming. Another request on
     // this thread must not mistake the active response for an idle turn.
-    tokio::time::sleep(Duration::from_secs(123)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     let exhausted = h.post("same-turn-budget").await.text().await.unwrap();
     assert_eq!(
         exhausted,
@@ -2222,7 +2238,7 @@ async fn partial_output_does_not_reset_the_overload_budget() {
     );
     // The resumed streak has not exhausted. Unlike the preceding assertion,
     // this idle reset can succeed only if the streamed-body guards were released.
-    tokio::time::sleep(Duration::from_secs(123)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
     let after_idle = h.post("same-turn-budget").await.text().await.unwrap();
     assert!(
         failed_event(&after_idle)["response"]["error"]["headers"]["retry-after"].is_string(),

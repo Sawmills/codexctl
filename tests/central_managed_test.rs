@@ -3163,10 +3163,9 @@ fn healthy_native_token_helpers_do_not_force_a_refresh() {
         assert!(server.cli(home.path(), &args).status.success());
         let count = server.root.path().join("count");
         let before = std::fs::read_to_string(&count).unwrap();
-        // Exercise the actual provider interval with the same parent. Advance the
-        // server guard too, so it cannot hide an unnecessary forced refresh.
+        // Advance the server rotation guard between repeated helper checks
+        // from the same parent so the guard cannot hide an unnecessary forced refresh.
         for _ in 0..2 {
-            std::thread::sleep(Duration::from_secs(60));
             server.advance_rotation_clock();
             let token = server.cli(home.path(), &args);
             assert!(

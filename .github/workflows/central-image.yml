@@ -31,7 +31,6 @@ jobs:
       id-token: write
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         include:
           - runner: ubuntu-24.04
@@ -58,6 +57,8 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           push: true
           tags: ${{ env.IMAGE }}:sha-${{ github.sha }}-${{ matrix.arch }}
+          cache-from: type=gha,scope=central-image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=central-image-${{ matrix.arch }}
       - name: Record immutable digest
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
