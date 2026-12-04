@@ -7,7 +7,7 @@
 [![CI](https://github.com/Sawmills/codexctl/actions/workflows/ci.yml/badge.svg)](https://github.com/Sawmills/codexctl/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Sawmills/codexctl?label=release)](https://github.com/Sawmills/codexctl/releases/latest)
 [![Rust](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](Cargo.toml)
-[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey.svg)](https://github.com/Sawmills/codexctl/releases/latest)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/Sawmills/codexctl/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 Run multiple Codex accounts across laptops, remote machines, and the Codex desktop app without juggling `auth.json` files, hitting silent credit bills, or duplicating refresh tokens.
@@ -89,7 +89,7 @@ Download release archives and SHA-256 checksums for macOS (`arm64`, `x86_64`) an
 <details>
 <summary>Manual shell completions (zsh, bash, fish)</summary>
 
-Completions use an offline alias resolver covering local profiles, cached server accounts, and borrowed accounts:
+Zsh and fish completions use an offline alias resolver covering local profiles, cached server accounts, and borrowed accounts:
 
 ```sh
 # zsh
@@ -179,7 +179,7 @@ codexctl whoami --json      # Current active account (server, app-auth, or local
 codexctl statusline         # Offline cached usage for tmux, Starship, zsh, or HerdR
 ```
 
-Add `codexctl statusline` to tmux (`~/.tmux.conf`) or Starship (`~/.config/starship.toml`) for zero-latency prompt usage (`work 76% wk · 5d14h`):
+Add `codexctl statusline` to tmux (`~/.tmux.conf`) or Starship (`~/.config/starship.toml`) for low-latency offline prompt usage (`work 76% wk · 5d14h`):
 
 ```tmux
 set -g status-interval 15

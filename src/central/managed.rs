@@ -1205,6 +1205,16 @@ async fn reconcile_owner_from_central(
             return Err(broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"));
         }
     }
+    // The old child may have cached the spent refresh token. Stop it before
+    // replacing local vault/auth files so a shutdown failure cannot leave a
+    // half-applied vault alongside a live child.
+    if let Some(rpc) = owner.rpc.as_mut() {
+        rpc.shutdown()
+            .await
+            .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?;
+    }
+    owner.rpc = None;
+    owner.refresh_enabled = false;
     vault::save(&owner.state, &owner.key, &committed)
         .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed"))?;
     store::atomic_write(
@@ -1215,15 +1225,6 @@ async fn reconcile_owner_from_central(
     .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed"))?;
     owner.vault = committed;
     owner.vault.revision = record.revision;
-    // The old child may have cached the spent refresh token. Stop it and let the
-    // next lease holder relaunch from the committed vault.
-    if let Some(rpc) = owner.rpc.as_mut() {
-        rpc.shutdown()
-            .await
-            .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?;
-    }
-    owner.rpc = None;
-    owner.refresh_enabled = false;
     // A retained settlement callback belongs to the preceding credential state.
     owner.recovery_generation = owner.recovery_generation.wrapping_add(1);
     if renewed {
@@ -1423,7 +1424,7 @@ fn catalog_needs_reconcile(
     let Some(committed_revision) = committed_revision else {
         return false;
     };
-    if read_only || stopping {
+    if read_only || stopping || owner.rpc.is_some() {
         return false;
     }
     if owner.routing_refused && owner.shared_revision.is_none() {
@@ -1528,7 +1529,11 @@ pub(super) async fn account_catalog(
                     }
                 }
                 Some(super::storage::AccountState::Active(revision)) => {
-                    shared_revisions.insert(entry.0.clone(), *revision);
+                    // Only pure PostgreSQL mode runs multi-replica HA with shared
+                    // renewal proof; keep Dual mode on its existing token-path sync.
+                    if central.mode() == super::storage::StoreMode::Postgres {
+                        shared_revisions.insert(entry.0.clone(), *revision);
+                    }
                     active.push(entry);
                 }
                 Some(super::storage::AccountState::Missing) | None => {
@@ -1559,19 +1564,25 @@ pub(super) async fn account_catalog(
             // advanced this account's revision (for example after login renewal
             // or token rotation). Listing still never spawns a refresh owner,
             // acquires a refresh lease, or contacts OpenAI's token endpoint.
-            let (mut summary, revision, access, seed, account) = {
+            let (mut summary, revision, access, seed, account, reconcile_failed) = {
                 let mut owner = owner.lock().await;
-                if catalog_needs_reconcile(
-                    &owner,
-                    shared_revision,
-                    broker.read_only,
-                    broker.stopping.load(Ordering::Acquire),
-                ) {
+                let mut reconcile_error = None;
+                let child_exited = !owner.home.try_exists().unwrap_or(true)
+                    || previous_owner_exited(&owner.home).is_ok();
+                if child_exited
+                    && catalog_needs_reconcile(
+                        &owner,
+                        shared_revision,
+                        broker.read_only,
+                        broker.stopping.load(Ordering::Acquire),
+                    )
+                {
                     match reconcile_owner_from_central(&broker, &mut owner, &key).await {
                         Ok(_) => {}
                         Err(error) if error.reason == "account_removed" => return None,
                         Err(error) => {
                             broker.record_failure(error.reason, "catalog_reconcile", error.status);
+                            reconcile_error = Some(error.reason);
                         }
                     }
                 }
@@ -1583,43 +1594,52 @@ pub(super) async fn account_catalog(
                     .and_then(|(at, _)| {
                         Some((super::server::usage(owner.limits.as_ref()?).ok()?, *at))
                     });
+                let mut summary = account_summary(&owner);
+                if let Some(reason) = reconcile_error {
+                    summary.available = false;
+                    summary.usage_stale = true;
+                    summary.usage_error = Some(reason.into());
+                }
                 (
-                    account_summary(&owner),
+                    summary,
                     revision,
                     vault::token(&owner.vault.auth).ok().map(str::to_owned),
                     seed,
                     account_key(&owner.vault.user, &owner.vault.alias),
+                    reconcile_error.is_some(),
                 )
             };
-            let failure = broker
-                .catalog
-                .read(
-                    &key,
-                    &revision,
-                    access.as_deref(),
-                    seed,
-                    &mut summary,
-                    freshness,
-                )
-                .await;
-            if let Some(reason) = failure {
-                broker.record_failure(reason, "catalog_usage", StatusCode::SERVICE_UNAVAILABLE);
+            if !reconcile_failed {
+                let failure = broker
+                    .catalog
+                    .read(
+                        &key,
+                        &revision,
+                        access.as_deref(),
+                        seed,
+                        &mut summary,
+                        freshness,
+                    )
+                    .await;
+                if let Some(reason) = failure {
+                    broker.record_failure(reason, "catalog_usage", StatusCode::SERVICE_UNAVAILABLE);
+                }
+                // Renewal or a token request may have changed the credential while
+                // the independent usage request was in flight. Do not publish its evidence.
+                let current = owner.lock().await;
+                summary.available = current.selectable();
+                if vault::digest(current.vault.auth.to_string().as_bytes()) != revision {
+                    summary.usage_stale = true;
+                    summary.usage_error = Some("credentials_changed".into());
+                }
+                if summary.usage_stale {
+                    summary.statusline_usage = None;
+                    summary.billing_class = api::BillingClass::Unknown;
+                    summary.credits = None;
+                    summary.usage_score = None;
+                }
+                drop(current);
             }
-            // Renewal or a token request may have changed the credential while
-            // the independent usage request was in flight. Do not publish its evidence.
-            let current = owner.lock().await;
-            summary.available = current.selectable();
-            if vault::digest(current.vault.auth.to_string().as_bytes()) != revision {
-                summary.usage_stale = true;
-                summary.usage_error = Some("credentials_changed".into());
-            }
-            if summary.usage_stale {
-                summary.statusline_usage = None;
-                summary.billing_class = api::BillingClass::Unknown;
-                summary.credits = None;
-                summary.usage_score = None;
-            }
-            drop(current);
             summary.live_sessions = Some(broker.activity.live_sessions(&account, 10 * 60));
             if let Some(central) = broker.central.as_ref()
                 && central.mode() != super::storage::StoreMode::File

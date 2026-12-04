@@ -2298,6 +2298,25 @@ async fn catalog_needs_reconcile_tracks_shared_revision_and_safety_gates() {
     assert!(!catalog_needs_reconcile(&owner, Some(2), false, false));
     assert!(catalog_needs_reconcile(&owner, Some(3), false, false));
     assert!(catalog_needs_reconcile(&owner, Some(4), false, false));
+
+    // A live child on this replica must never be reconciled by a catalog read.
+    let binary = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/central_codex.py");
+    store::atomic_write(
+        &owner.state.join("catalog-fixture.json"),
+        &serde_json::to_vec(&json!({
+            "mode_file": fixture._root.path().join("mode"),
+            "refresh_counter": fixture._root.path().join("count"),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    store::atomic_write(&fixture._root.path().join("mode"), b"startup").unwrap();
+    store::atomic_write(&fixture._root.path().join("count"), b"0").unwrap();
+    owner.rpc = Some(Rpc::start(&binary, &owner.home).await.unwrap());
+    assert!(!catalog_needs_reconcile(&owner, Some(5), false, false));
+    if let Some(mut rpc) = owner.rpc.take() {
+        rpc.shutdown().await.unwrap();
+    }
 }
 
 #[cfg(feature = "central-real-db-tests")]
