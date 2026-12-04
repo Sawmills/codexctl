@@ -2,21 +2,56 @@
 
 use super::{CentralStore, StoreMode};
 use anyhow::{Context, Result};
+use std::{
+    fs::{File, OpenOptions, TryLockError},
+    path::PathBuf,
+    time::Duration,
+};
 use tokio::sync::Semaphore;
 
 static MIGRATIONS: Semaphore = Semaphore::const_new(1);
+
+fn cross_process_migration_lock_path() -> PathBuf {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in std::env::var("DATABASE_URL").unwrap_or_default().bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    std::env::temp_dir().join(format!("codexctl-pg-migrate-{hash:016x}.lock"))
+}
+
+async fn acquire_cross_process_migration_lock() -> Result<File> {
+    let path = cross_process_migration_lock_path();
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open migration lock {}", path.display()))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(5)).await,
+            Err(TryLockError::Error(error)) => {
+                return Err(error)
+                    .with_context(|| format!("lock migration lock {}", path.display()));
+            }
+        }
+    }
+}
 
 pub(in crate::central) async fn bootstrap(store: &CentralStore) -> Result<()> {
     // Wait outside migrate's operation budget; file fixtures never join this queue.
     let _slot = if store.mode() == StoreMode::File {
         None
     } else {
-        Some(
-            MIGRATIONS
-                .acquire()
-                .await
-                .context("fixture migration queue closed")?,
-        )
+        let permit = MIGRATIONS
+            .acquire()
+            .await
+            .context("fixture migration queue closed")?;
+        let cross_process = acquire_cross_process_migration_lock().await?;
+        Some((permit, cross_process))
     };
     store.migrate().await
 }
