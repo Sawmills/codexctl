@@ -43,8 +43,8 @@ jobs:
 
   check:
     name: Check
-    # trunk-ignore(actionlint/runner-label): Namespace fleet-medium profile
-    runs-on: namespace-profile-fleet-medium
+    # trunk-ignore(actionlint/runner-label): Existing Namespace profile
+    runs-on: namespace-profile-sawmills-runner
     services:
       postgres:
         image: postgres:16
@@ -61,7 +61,6 @@ jobs:
     env:
       DATABASE_URL: postgres://postgres@localhost:5432/codexctl?sslmode=disable
       CODEXCTL_CENTRAL_DB_TLS: "0"
-      CARGO_BUILD_JOBS: "1"
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
@@ -74,23 +73,47 @@ jobs:
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
           components: rustfmt, clippy
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: nextest
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          shared-key: ci-check
 
       - name: Clippy
-        run: cargo clippy --all-targets
+        run: cargo clippy --locked --all-targets --features central-real-db-tests
 
       - name: Test
-        run: cargo test --all-targets --features central-real-db-tests
+        run: cargo nextest run --locked --all-targets --features central-real-db-tests --no-fail-fast
 
-      - name: Central prototype
-        run: |
-          cargo clippy --all-targets --features central-prototype
-          cargo test --all-targets --features central-prototype
-          cargo test --all-targets --no-default-features
-          cargo build --bin codexctl-central --features central-prototype
+  check-local:
+    name: Check (no-default-features)
+    runs-on: namespace-profile-sawmills-runner
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_SPLIT_DEBUGINFO: "off"
+      CARGO_PROFILE_TEST_SPLIT_DEBUGINFO: "off"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          components: clippy
+      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
+        with:
+          tool: nextest
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          shared-key: ci-check-local
 
-      - name: Build
-        run: cargo build --release
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --no-default-features
+
+      - name: Test
+        run: cargo nextest run --locked --all-targets --no-default-features --no-fail-fast
 
   audit:
     name: Dependency Audit
@@ -119,7 +142,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
-          components: rustfmt, clippy
+          components: rustfmt
       - name: Set up Trunk
         uses: trunk-io/trunk-action/setup@04ba50e7658c81db7356da96657e6e77f220bfa3 # v1
       - name: Install OSV scanner
@@ -139,7 +162,8 @@ jobs:
           else
             baseline=(--all)
           fi
-          "$TRUNK_PATH" check --ci "${baseline[@]}" --github-commit "$TRUNK_HEAD_SHA"
+          # Clippy runs with --all-targets -Dwarnings in Check and Check (no-default-features).
+          "$TRUNK_PATH" check --ci --filter=-clippy "${baseline[@]}" --github-commit "$TRUNK_HEAD_SHA"
           .trunk/tools/osv-scanner --version
           .trunk/tools/osv-scanner --lockfile=Cargo.lock --format json
 

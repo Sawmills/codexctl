@@ -91,6 +91,7 @@ pub struct RelayConfig {
     upstream: String,
     rate_budget: Duration,
     overloaded_budget: Duration,
+    idle_reset: Duration,
     read_timeout: Duration,
     log: Log,
     central: Option<CentralReporter>,
@@ -114,6 +115,7 @@ impl RelayConfig {
             upstream: upstream.to_owned(),
             rate_budget: DEFAULT_RATE_BUDGET,
             overloaded_budget: DEFAULT_OVERLOADED_BUDGET,
+            idle_reset: policy::STREAK_IDLE,
             read_timeout: DEFAULT_READ_TIMEOUT,
             log: Arc::new(|line| eprintln!("{line}")),
             central: None,
@@ -132,6 +134,13 @@ impl RelayConfig {
     pub fn with_budgets(mut self, rate: Duration, overloaded: Duration) -> Self {
         self.rate_budget = rate;
         self.overloaded_budget = overloaded;
+        self
+    }
+
+    /// Sets how long a thread must stay idle past its advised retry time before
+    /// the next request starts a fresh retry streak (default: 120 seconds).
+    pub fn with_idle_reset(mut self, idle_reset: Duration) -> Self {
+        self.idle_reset = idle_reset;
         self
     }
 
@@ -361,10 +370,10 @@ pub async fn serve(
     let relay = Relay {
         upstream: config.upstream.into(),
         client,
-        streaks: Arc::new(Mutex::new(Streaks::new(
-            config.rate_budget,
-            config.overloaded_budget,
-        ))),
+        streaks: Arc::new(Mutex::new(
+            Streaks::new(config.rate_budget, config.overloaded_budget)
+                .with_idle_reset(config.idle_reset),
+        )),
         counts: Arc::default(),
         stream_failures: Arc::default(),
         open_streams,

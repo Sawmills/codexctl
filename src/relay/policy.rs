@@ -16,7 +16,7 @@ const BASE_DELAY_SECS: u64 = 2;
 const MAX_DELAY_SECS: u64 = 60;
 /// A request this long after the advised retry time starts a new streak:
 /// Codex retries at that time, so a longer gap means a later resume.
-const STREAK_IDLE: Duration = Duration::from_secs(120);
+pub(crate) const STREAK_IDLE: Duration = Duration::from_secs(120);
 /// Streaks idle this long are dropped so the table stays bounded.
 const STREAK_EVICT: Duration = Duration::from_secs(3600);
 /// Amortize the global expiry scan across incoming requests.
@@ -119,6 +119,7 @@ struct Streak {
 pub(crate) struct Streaks {
     rate_budget: Duration,
     overloaded_budget: Duration,
+    idle_reset: Duration,
     by_thread: HashMap<String, Streak>,
     in_flight: HashMap<String, usize>,
     last_pruned: Option<Instant>,
@@ -131,6 +132,7 @@ impl Streaks {
         Self {
             rate_budget,
             overloaded_budget,
+            idle_reset: STREAK_IDLE,
             by_thread: HashMap::new(),
             in_flight: HashMap::new(),
             last_pruned: None,
@@ -139,15 +141,19 @@ impl Streaks {
         }
     }
 
+    pub(crate) fn with_idle_reset(mut self, idle_reset: Duration) -> Self {
+        self.idle_reset = idle_reset;
+        self
+    }
+
     /// Idle is measured when a request arrives, not when its stream fails.
     /// Time spent streaming output must still count against the old budget.
     fn request(&mut self, thread: &str, now: Instant) {
         self.prune(now);
         if !self.in_flight.contains_key(thread)
-            && self
-                .by_thread
-                .get(thread)
-                .is_some_and(|streak| now.saturating_duration_since(streak.retry_at) > STREAK_IDLE)
+            && self.by_thread.get(thread).is_some_and(|streak| {
+                now.saturating_duration_since(streak.retry_at) > self.idle_reset
+            })
         {
             self.end(thread);
         }
