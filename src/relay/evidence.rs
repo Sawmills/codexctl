@@ -12,6 +12,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 use tokio::sync::mpsc;
 
@@ -19,6 +20,8 @@ const DAILY_BYTES: u64 = 4 * 1024 * 1024;
 const REQUEST_BYTES: u64 = 3 * 1024 * 1024;
 const RETAIN_DAYS: i64 = 7;
 const DROP_REASONS: [&str; 3] = ["queue_full", "io", "daily_limit"];
+pub(super) const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
+const MIN_MAINTENANCE_INTERVAL: Duration = Duration::from_millis(10);
 
 pub(super) enum Observation<'a> {
     Headers,
@@ -69,6 +72,7 @@ pub(super) struct Evidence {
 impl Evidence {
     pub(super) fn start(
         directory: Option<PathBuf>,
+        maintenance_interval: Duration,
     ) -> Result<(Self, Option<tokio::task::JoinHandle<()>>)> {
         let dropped = Arc::new([const { AtomicU64::new(0) }; 3]);
         let maintenance_failed = Arc::new(AtomicU64::new(0));
@@ -86,8 +90,9 @@ impl Evidence {
         let (sender, mut receiver) = mpsc::channel::<Record>(256);
         let errors = dropped.clone();
         let maintenance_errors = maintenance_failed.clone();
+        let maintenance_interval = maintenance_interval.max(MIN_MAINTENANCE_INTERVAL);
         let worker = tokio::spawn(async move {
-            let mut maintenance = tokio::time::interval(std::time::Duration::from_secs(60));
+            let mut maintenance = tokio::time::interval(maintenance_interval);
             maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 let record = tokio::select! {

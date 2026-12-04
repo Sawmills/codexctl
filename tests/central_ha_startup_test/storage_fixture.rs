@@ -72,6 +72,10 @@ pub(super) async fn confirm_legacy_owners_settled(
 async fn execute(commands: Vec<(&'static str, Command)>) -> Vec<std::process::Output> {
     // Admission does not consume the real CLI's operation budget.
     let _slot = ADMISSION.acquire().await.unwrap();
+    let _cross_process =
+        codexctl::central::storage::test_support::acquire_cross_process_migration_lock()
+            .await
+            .unwrap();
     let mut outputs = Vec::with_capacity(commands.len());
     for (operation, mut command) in commands {
         let output = command.kill_on_drop(true).output().await.unwrap();

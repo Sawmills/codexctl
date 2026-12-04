@@ -928,7 +928,12 @@ async fn evidence_expiry_runs_at_startup_and_while_the_relay_is_idle() {
         .join(format!("{}.jsonl", today - chrono::Duration::days(5)));
     std::fs::write(&expired, b"").unwrap();
     std::fs::write(&retained, b"").unwrap();
-    let h = harness_with(vec![], |config| config.with_evidence_dir(directory.path())).await;
+    let h = harness_with(vec![], |config| {
+        config
+            .with_evidence_dir(directory.path())
+            .with_evidence_maintenance_interval(Duration::from_millis(200))
+    })
+    .await;
     tokio::time::timeout(Duration::from_secs(3), async {
         while expired.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -939,13 +944,13 @@ async fn evidence_expiry_runs_at_startup_and_while_the_relay_is_idle() {
     assert!(retained.exists());
     // No response/append occurs. Maintenance must also run after startup.
     std::fs::write(&expired, b"").unwrap();
-    tokio::time::timeout(Duration::from_secs(65), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         while expired.exists() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("idle maintenance must prune expired evidence within one minute");
+    .expect("idle maintenance must prune expired evidence");
     assert!(retained.exists());
     assert!(h.upstream.seen.lock().unwrap().bodies.is_empty());
     assert!(

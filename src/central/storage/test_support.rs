@@ -1,27 +1,73 @@
 //! Preparation of synthetic account-server storage fixtures.
 
+#[cfg(test)]
 use super::{CentralStore, StoreMode};
 use anyhow::{Context, Result};
+use std::{
+    fs::{File, OpenOptions, TryLockError},
+    path::PathBuf,
+    time::Duration,
+};
+#[cfg(test)]
 use tokio::sync::Semaphore;
 
+#[cfg(test)]
 static MIGRATIONS: Semaphore = Semaphore::const_new(1);
 
+fn cross_process_migration_lock_path() -> PathBuf {
+    let lock_identity = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+        ["DB_HOST", "DB_PORT", "DB_NAME", "DB_USER"]
+            .into_iter()
+            .map(|name| format!("{name}={}", std::env::var(name).unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join("\0")
+    });
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in lock_identity.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    std::env::temp_dir().join(format!("codexctl-pg-migrate-{hash:016x}.lock"))
+}
+
+pub async fn acquire_cross_process_migration_lock() -> Result<File> {
+    let path = cross_process_migration_lock_path();
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open migration lock {}", path.display()))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(5)).await,
+            Err(TryLockError::Error(error)) => {
+                return Err(error)
+                    .with_context(|| format!("lock migration lock {}", path.display()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub(in crate::central) async fn bootstrap(store: &CentralStore) -> Result<()> {
     // Wait outside migrate's operation budget; file fixtures never join this queue.
     let _slot = if store.mode() == StoreMode::File {
         None
     } else {
-        Some(
-            MIGRATIONS
-                .acquire()
-                .await
-                .context("fixture migration queue closed")?,
-        )
+        let permit = MIGRATIONS
+            .acquire()
+            .await
+            .context("fixture migration queue closed")?;
+        let cross_process = acquire_cross_process_migration_lock().await?;
+        Some((permit, cross_process))
     };
     store.migrate().await
 }
 
-#[cfg(feature = "central-real-db-tests")]
+#[cfg(all(test, feature = "central-real-db-tests"))]
 mod tests {
     use super::*;
     use crate::central::{storage::StoreMode, vault};

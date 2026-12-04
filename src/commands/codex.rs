@@ -2683,7 +2683,9 @@ mod tests {
         );
         std::fs::write(&rollout, &content).unwrap();
         let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86_400);
-        std::fs::File::open(&rollout)
+        std::fs::File::options()
+            .write(true)
+            .open(&rollout)
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(old_time))
             .unwrap();
@@ -2704,7 +2706,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&rollout).unwrap(), content);
 
         // Re-cap and confirm `exec fork` restores too.
-        std::fs::File::open(&rollout)
+        std::fs::File::options()
+            .write(true)
+            .open(&rollout)
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(old_time))
             .unwrap();
