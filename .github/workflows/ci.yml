@@ -42,9 +42,13 @@ jobs:
         run: cargo fmt --all -- --check
 
   check:
-    name: Check
+    name: Check (${{ matrix.shard }}/2)
     # trunk-ignore(actionlint/runner-label): Existing Namespace profile
     runs-on: namespace-profile-sawmills-runner
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     services:
       postgres:
         image: postgres:16
@@ -79,12 +83,31 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           shared-key: ci-check
+          save-if: ${{ matrix.shard == 1 }}
 
       - name: Clippy
+        if: matrix.shard == 1
         run: cargo clippy --locked --all-targets --features central-real-db-tests
 
       - name: Test
-        run: cargo nextest run --locked --all-targets --features central-real-db-tests --no-fail-fast
+        run: cargo nextest run --locked --all-targets --features central-real-db-tests --partition hash:${{ matrix.shard }}/2 --no-fail-fast
+
+  build-release:
+    name: Build (release)
+    runs-on: namespace-profile-sawmills-runner
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          shared-key: release-x86_64-unknown-linux-gnu
+
+      - name: Build
+        run: cargo build --locked --release --target x86_64-unknown-linux-gnu
 
   check-local:
     name: Check (no-default-features)
@@ -143,6 +166,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
           components: rustfmt
+      - name: Cache Trunk tools
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/trunk
+          key: trunk-${{ runner.os }}-${{ hashFiles('.trunk/trunk.yaml') }}
+          restore-keys: trunk-${{ runner.os }}-
       - name: Set up Trunk
         uses: trunk-io/trunk-action/setup@04ba50e7658c81db7356da96657e6e77f220bfa3 # v1
       - name: Install OSV scanner
@@ -169,7 +198,7 @@ jobs:
 
   build-macos:
     name: Build (macOS)
-    # macOS release builds run on every tag in release.yml (macos-15, macos-15-intel).
+    # macOS release builds run on every tag in release.yml (macos-15 for arm64 and x86_64).
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: macos-latest
     steps:

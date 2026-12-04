@@ -182,11 +182,12 @@ impl Streaks {
             return;
         }
         self.last_pruned = Some(now);
+        let evict_after = STREAK_EVICT.max(self.idle_reset);
         self.by_thread.retain(|thread, streak| {
             self.in_flight.contains_key(thread)
                 || now.saturating_duration_since(streak.started) < streak.budget
                 || now.saturating_duration_since(streak.last_activity.max(streak.retry_at))
-                    <= STREAK_EVICT
+                    <= evict_after
         });
     }
 
