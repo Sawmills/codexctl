@@ -1414,6 +1414,25 @@ async fn accounts(State(broker): State<Broker>, headers: HeaderMap) -> Result<Re
     Ok(([("cache-control", "no-store")], Json(result)).into_response())
 }
 
+fn catalog_needs_reconcile(
+    owner: &Owner,
+    committed_revision: Option<i64>,
+    read_only: bool,
+    stopping: bool,
+) -> bool {
+    let Some(committed_revision) = committed_revision else {
+        return false;
+    };
+    if read_only || stopping {
+        return false;
+    }
+    if owner.routing_refused && owner.shared_revision.is_none() {
+        return false;
+    }
+    let local_shared = owner.shared_revision.unwrap_or(owner.vault.revision);
+    committed_revision > owner.vault.revision || committed_revision > local_shared
+}
+
 pub(super) async fn account_catalog(
     broker: &Broker,
     user: &str,
@@ -1478,6 +1497,7 @@ pub(super) async fn account_catalog(
     }
     // Borrowed entries count too: a borrower with no owned account can still
     // list a healthy loan while an unrelated account awaits recovery.
+    let mut shared_revisions = BTreeMap::<String, i64>::new();
     if let Some(central) = broker
         .central
         .as_ref()
@@ -1493,23 +1513,27 @@ pub(super) async fn account_catalog(
             .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed"))?;
         let mut active = Vec::with_capacity(owners.len());
         for entry in owners {
-            if matches!(
-                states.get(&entry.0),
-                Some(super::storage::AccountState::Removed)
-            ) {
-                if let Ok(mut held) = entry.1.try_lock()
-                    && stop_removed_owner(&mut held).await.is_err()
-                {
-                    // Keep the evidence and retry stopping on later requests,
-                    // but never hide unrelated accounts behind this failure.
-                    broker.record_failure(
-                        "catalog_owner_unavailable",
-                        "catalog_removed_stop",
-                        StatusCode::SERVICE_UNAVAILABLE,
-                    );
+            match states.get(&entry.0) {
+                Some(super::storage::AccountState::Removed) => {
+                    if let Ok(mut held) = entry.1.try_lock()
+                        && stop_removed_owner(&mut held).await.is_err()
+                    {
+                        // Keep the evidence and retry stopping on later requests,
+                        // but never hide unrelated accounts behind this failure.
+                        broker.record_failure(
+                            "catalog_owner_unavailable",
+                            "catalog_removed_stop",
+                            StatusCode::SERVICE_UNAVAILABLE,
+                        );
+                    }
                 }
-            } else {
-                active.push(entry);
+                Some(super::storage::AccountState::Active(revision)) => {
+                    shared_revisions.insert(entry.0.clone(), *revision);
+                    active.push(entry);
+                }
+                Some(super::storage::AccountState::Missing) | None => {
+                    active.push(entry);
+                }
             }
         }
         owners = active;
@@ -1527,13 +1551,30 @@ pub(super) async fn account_catalog(
             } else {
                 freshness
             };
+        let shared_revision = shared_revisions.get(&key).copied();
         let broker = broker.clone();
         let user = user.clone();
         tokio::spawn(async move {
-            // Copy only the access credential. Listing never snapshots, refreshes,
-            // persists, or changes the credential owner's availability.
+            // Reconcile committed shared credentials when another replica has
+            // advanced this account's revision (for example after login renewal
+            // or token rotation). Listing still never spawns a refresh owner,
+            // acquires a refresh lease, or contacts OpenAI's token endpoint.
             let (mut summary, revision, access, seed, account) = {
-                let owner = owner.lock().await;
+                let mut owner = owner.lock().await;
+                if catalog_needs_reconcile(
+                    &owner,
+                    shared_revision,
+                    broker.read_only,
+                    broker.stopping.load(Ordering::Acquire),
+                ) {
+                    match reconcile_owner_from_central(&broker, &mut owner, &key).await {
+                        Ok(_) => {}
+                        Err(error) if error.reason == "account_removed" => return None,
+                        Err(error) => {
+                            broker.record_failure(error.reason, "catalog_reconcile", error.status);
+                        }
+                    }
+                }
                 let revision = vault::digest(owner.vault.auth.to_string().as_bytes());
                 let seed = owner
                     .limits_observed
@@ -1635,14 +1676,16 @@ pub(super) async fn account_catalog(
                     paused: paused.map(str::to_owned),
                 });
             }
-            summary
+            Some(summary)
         })
     });
     let mut result = Vec::new();
     for task in futures::future::join_all(tasks).await {
-        result.push(
-            task.map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "catalog_task_failed"))?,
-        );
+        if let Some(summary) =
+            task.map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "catalog_task_failed"))?
+        {
+            result.push(summary);
+        }
     }
     result.sort_by(|a, b| a.alias.cmp(&b.alias));
     Ok(result)

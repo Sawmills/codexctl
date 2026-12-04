@@ -993,25 +993,41 @@ impl CentralStore {
         }
     }
 
-    /// Batch authority metadata without reading credential bytes. Unknown keys
-    /// stay Missing; a tombstone is never replaced with local fallback data.
+    /// Batch authority metadata without reading credential bytes. Active entries
+    /// carry their committed shared revision so replicas can spot stale owners.
+    /// Unknown keys stay Missing; a tombstone is never replaced with local fallback data.
     pub(in crate::central) async fn account_lifecycles(
         &self,
         ids: &[String],
-    ) -> Result<BTreeMap<String, AccountState<()>>> {
+    ) -> Result<BTreeMap<String, AccountState<i64>>> {
         let db = match self {
             Self::Postgres(db) | Self::Dual { postgres: db, .. } => db,
             Self::File(_) => bail!("shared lifecycle lookup requires PostgreSQL"),
         };
         bounded_db(async {
-            let mut states=ids.iter().map(|id|(id.clone(),AccountState::Missing)).collect::<BTreeMap<_,_>>();
-            for row in db.client().await?.query(
-                "SELECT account_id,deleted_at IS NOT NULL FROM central_accounts WHERE account_id=ANY($1)",&[&ids],
-            ).await? {
-                states.insert(row.get(0),if row.get::<_,bool>(1) {AccountState::Removed} else {AccountState::Active(())});
+            let mut states = ids
+                .iter()
+                .map(|id| (id.clone(), AccountState::Missing))
+                .collect::<BTreeMap<_, _>>();
+            for row in db
+                .client()
+                .await?
+                .query(
+                    "SELECT account_id,deleted_at IS NOT NULL,revision FROM central_accounts WHERE account_id=ANY($1)",
+                    &[&ids],
+                )
+                .await?
+            {
+                let state = if row.get::<_, bool>(1) {
+                    AccountState::Removed
+                } else {
+                    AccountState::Active(row.get::<_, i64>(2))
+                };
+                states.insert(row.get(0), state);
             }
             Ok(states)
-        }).await
+        })
+        .await
     }
 
     pub(in crate::central) async fn lookup_active_account_alias(
