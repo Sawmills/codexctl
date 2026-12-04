@@ -1567,15 +1567,13 @@ pub(super) async fn account_catalog(
             let (mut summary, revision, access, seed, account, reconcile_failed) = {
                 let mut owner = owner.lock().await;
                 let mut reconcile_error = None;
-                let child_exited = !owner.home.try_exists().unwrap_or(true)
-                    || previous_owner_exited(&owner.home).is_ok();
-                if child_exited
-                    && catalog_needs_reconcile(
-                        &owner,
-                        shared_revision,
-                        broker.read_only,
-                        broker.stopping.load(Ordering::Acquire),
-                    )
+                if catalog_needs_reconcile(
+                    &owner,
+                    shared_revision,
+                    broker.read_only,
+                    broker.stopping.load(Ordering::Acquire),
+                ) && (!owner.home.try_exists().unwrap_or(true)
+                    || previous_owner_exited(&owner.home).is_ok())
                 {
                     match reconcile_owner_from_central(&broker, &mut owner, &key).await {
                         Ok(_) => {}
@@ -1599,6 +1597,17 @@ pub(super) async fn account_catalog(
                     summary.available = false;
                     summary.usage_stale = true;
                     summary.usage_error = Some(reason.into());
+                    summary.usage_age_seconds = None;
+                    summary.statusline_usage = None;
+                    summary.primary_used = None;
+                    summary.secondary_used = None;
+                    summary.primary_window_seconds = None;
+                    summary.secondary_window_seconds = None;
+                    summary.primary_resets_at = None;
+                    summary.resets_at = None;
+                    summary.usage_score = None;
+                    summary.billing_class = api::BillingClass::Unknown;
+                    summary.credits = None;
                 }
                 (
                     summary,
