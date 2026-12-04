@@ -41,14 +41,14 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
-  check:
-    name: Check (${{ matrix.shard }}/2)
+  check-shards:
+    name: Check (${{ matrix.shard }}/3)
     # trunk-ignore(actionlint/runner-label): Existing Namespace profile
     runs-on: namespace-profile-sawmills-runner
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3]
     services:
       postgres:
         image: postgres:16
@@ -90,7 +90,7 @@ jobs:
         run: cargo clippy --locked --all-targets --features central-real-db-tests
 
       - name: Test
-        run: cargo nextest run --locked --all-targets --features central-real-db-tests --partition hash:${{ matrix.shard }}/2 --no-fail-fast
+        run: cargo nextest run --locked --all-targets --features central-real-db-tests --partition hash:${{ matrix.shard }}/3 --no-fail-fast
 
   build-release:
     name: Build (release)
@@ -138,6 +138,18 @@ jobs:
       - name: Test
         run: cargo nextest run --locked --all-targets --no-default-features --no-fail-fast
 
+  check:
+    name: Check
+    needs: [check-shards, check-local, build-release]
+    if: always()
+    runs-on: ubuntu-slim
+    steps:
+      - name: Verify check jobs succeeded
+        run: |
+          test "${{ needs.check-shards.result }}" = "success"
+          test "${{ needs.check-local.result }}" = "success"
+          test "${{ needs.build-release.result }}" = "success"
+
   audit:
     name: Dependency Audit
     if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
@@ -157,7 +169,7 @@ jobs:
 
   trunk:
     name: Trunk Check
-    runs-on: ubuntu-slim
+    runs-on: namespace-profile-sawmills-runner
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
