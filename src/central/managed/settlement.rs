@@ -21,14 +21,13 @@ pub(in super::super) struct LeaseWindow {
 }
 
 pub(in super::super) fn fence_background_owner(owner: &mut RefreshOwner) {
-    owner.fence(false);
-    owner.routing_refused = true;
+    owner.available = false;
     owner.refresh_enabled = false;
+    owner.routing_refused = true;
 }
 
 pub(super) fn fence_background_probe(owner: &mut RefreshOwner) {
     owner.available = false;
-    owner.routing_refused = true;
     owner.refresh_enabled = false;
 }
 
@@ -65,13 +64,13 @@ where
 }
 
 pub(in super::super) async fn terminate_lost_import(owner: &mut RefreshOwner) {
+    // Closing the RPC is the first action after lease loss. This prevents an
+    // in-flight account/read from rotating credentials after a successor
+    // acquires the account lease.
     if let Some(rpc) = owner.rpc.take() {
         rpc.terminate().await;
     }
     fence_background_owner(owner);
-    owner.retryable_unavailable = false;
-    owner.retry_started = None;
-    owner.retry_failures = 0;
 }
 
 // Settlement may finish a refresh after the request deadline. Keep the stopped

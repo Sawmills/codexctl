@@ -2173,7 +2173,11 @@ fn server_failure_diagnostics_probe() {
 fn server_failure_diagnostics_print_only_a_bounded_sanitized_tail() {
     for mode in ["failure", "http", "startup", "success"] {
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "server_failure_diagnostics_probe", "--nocapture"])
+            .args([
+                "--exact",
+                "service_and_add::server_failure_diagnostics_probe",
+                "--nocapture",
+            ])
             .env("CENTRAL_TEST_FAILURE_DIAGNOSTICS", mode)
             .output()
             .unwrap();
