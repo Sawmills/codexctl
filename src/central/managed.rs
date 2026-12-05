@@ -5,14 +5,16 @@ use owner_request::{initialize_owner, recover_unhealthy_owners, token};
 // Existing authority/epoch tests exercise private implementation seams only.
 #[cfg(test)]
 use owner_request::{
-    SettlementRecovery, fence_background_owner, lease_guarded_verification,
+    BackgroundRecovery, SettlementRecovery, fence_background_owner, lease_guarded_verification,
     settle_background_recovery, terminate_lost_import,
 };
 
 use super::{
-    catalog, enrollment, fast_path, relogin,
+    catalog, enrollment, fast_path,
+    owner::{Owner, TokenFailure, TokenRequest, TokenResponse},
+    relay_ingest::{AcceptedRelayEvent, RelayEvent, RelayMetrics, RelayTokenBucket},
+    relogin,
     rpc::Rpc,
-    server::{Owner, TokenFailure, TokenRequest, TokenResponse},
     storage::{CentralStore, CredentialRecord},
     transport,
     vault::{self, Vault},
@@ -127,157 +129,6 @@ pub(super) struct AccountIndex {
     pub(super) alias: String,
 }
 type Owners = BTreeMap<String, (AccountIndex, Arc<Mutex<Owner>>)>;
-
-const RELAY_EVENT_BUCKET_CAPACITY: f64 = 32.0;
-const RELAY_EVENT_BUCKET_REFILL_PER_SECOND: f64 = 1.0;
-const RELAY_EVENT_KINDS: &[&str] = &["rate_429", "overloaded"];
-const RELAY_EVENT_ACCOUNT_CLASSES: &[&str] = &["included", "credit", "unknown"];
-const RELAY_EVENT_OUTCOMES: &[&str] =
-    &["advised", "recovered", "exhausted", "terminal_passthrough"];
-
-#[derive(Clone, Debug, Ord, PartialOrd, Eq, PartialEq)]
-struct RelayMetricKey {
-    kind: String,
-    model: String,
-    account_class: String,
-    outcome: String,
-}
-
-struct RelayMetrics {
-    accepted: BTreeMap<RelayMetricKey, u64>,
-    event_timestamps: BTreeMap<RelayMetricKey, i64>,
-    rejected: BTreeMap<&'static str, u64>,
-    buckets: BTreeMap<String, RelayTokenBucket>,
-}
-
-impl Default for RelayMetrics {
-    fn default() -> Self {
-        let mut accepted = BTreeMap::new();
-        for kind in RELAY_EVENT_KINDS {
-            for model in crate::RELAY_KNOWN_MODELS
-                .iter()
-                .copied()
-                .chain(std::iter::once("other"))
-            {
-                for account_class in RELAY_EVENT_ACCOUNT_CLASSES {
-                    accepted.insert(
-                        RelayMetricKey {
-                            kind: (*kind).into(),
-                            model: model.into(),
-                            account_class: (*account_class).into(),
-                            outcome: "exhausted".into(),
-                        },
-                        0,
-                    );
-                }
-            }
-        }
-        Self {
-            accepted,
-            event_timestamps: BTreeMap::new(),
-            rejected: BTreeMap::new(),
-            buckets: BTreeMap::new(),
-        }
-    }
-}
-
-struct RelayTokenBucket {
-    tokens: f64,
-    last: std::time::Instant,
-    capacity: f64,
-    refill: f64,
-}
-
-impl RelayTokenBucket {
-    fn new() -> Self {
-        Self::with_limits(
-            RELAY_EVENT_BUCKET_CAPACITY,
-            RELAY_EVENT_BUCKET_REFILL_PER_SECOND,
-        )
-    }
-    fn with_limits(capacity: f64, refill: f64) -> Self {
-        Self {
-            tokens: capacity,
-            last: std::time::Instant::now(),
-            capacity,
-            refill,
-        }
-    }
-
-    fn take(&mut self) -> bool {
-        let now = std::time::Instant::now();
-        let elapsed = now.duration_since(self.last).as_secs_f64();
-        self.tokens = (self.tokens + elapsed * self.refill).min(self.capacity);
-        self.last = now;
-        if self.tokens < 1.0 {
-            return false;
-        }
-        self.tokens -= 1.0;
-        true
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RelayCapacityEvent {
-    kind: String,
-    model: String,
-    account_class: String,
-    outcome: String,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum RelayEvent {
-    AccountCapacity(super::capacity::Report),
-    Capacity(RelayCapacityEvent),
-    Stop(crate::outcomes::StopReport),
-    Selection(crate::outcomes::SelectionReport),
-}
-
-enum AcceptedRelayEvent {
-    AccountCapacity(super::capacity::Report),
-    Capacity(RelayMetricKey),
-    Stop(crate::outcomes::StopReport),
-    Selection(crate::outcomes::SelectionReport),
-}
-
-impl RelayEvent {
-    fn validate(self) -> Option<AcceptedRelayEvent> {
-        match self {
-            Self::AccountCapacity(report) => report
-                .account_capacity
-                .validate()
-                .ok()
-                .map(|_| AcceptedRelayEvent::AccountCapacity(report)),
-            Self::Capacity(event) => event.validate().ok().map(AcceptedRelayEvent::Capacity),
-            Self::Stop(report) => Some(AcceptedRelayEvent::Stop(report)),
-            Self::Selection(report) => Some(AcceptedRelayEvent::Selection(report)),
-        }
-    }
-}
-
-impl RelayCapacityEvent {
-    fn validate(self) -> Result<RelayMetricKey, ()> {
-        if !RELAY_EVENT_KINDS.contains(&self.kind.as_str())
-            || !RELAY_EVENT_ACCOUNT_CLASSES.contains(&self.account_class.as_str())
-            || !RELAY_EVENT_OUTCOMES.contains(&self.outcome.as_str())
-        {
-            return Err(());
-        }
-        let model = if crate::RELAY_KNOWN_MODELS.contains(&self.model.as_str()) {
-            self.model
-        } else {
-            "other".into()
-        };
-        Ok(RelayMetricKey {
-            kind: self.kind,
-            model,
-            account_class: self.account_class,
-            outcome: self.outcome,
-        })
-    }
-}
 // Overlap retains a seat reservation even if UID evidence is missing or conflicts.
 // It is never permission to replace credentials.
 pub(super) fn overlaps(left: &Value, right: &Value) -> bool {
@@ -581,12 +432,12 @@ pub(super) fn account_summary(owner: &Owner) -> Account {
     let usage = owner
         .limits
         .as_ref()
-        .and_then(|v| super::server::usage(v).ok());
+        .and_then(|v| super::owner::usage(v).ok());
     let windows = usage.as_ref().and_then(|u| u.rate_limit.as_ref());
     let billing = owner
         .limits
         .as_ref()
-        .map(super::server::billing_class)
+        .map(super::owner::billing_class)
         .unwrap_or(api::BillingClass::Unknown);
     Account {
         user_id: owner.vault.user.clone(),
@@ -633,7 +484,7 @@ pub(super) fn account_summary(owner: &Owner) -> Account {
         usage_score: owner
             .limits
             .as_ref()
-            .and_then(|v| super::server::usage(v).ok())
+            .and_then(|v| super::owner::usage(v).ok())
             .and_then(|u| u.rate_limit.map(|r| r.availability_score())),
         live_sessions: Some(0),
         recent_429_rate: None,
@@ -1382,7 +1233,7 @@ async fn refresh_legacy_usage(broker: &Broker, token: &mut TokenResponse, need_a
             return;
         }
     };
-    token.billing_class = Some(super::server::usage_billing_class(&authoritative));
+    token.billing_class = Some(super::owner::usage_billing_class(&authoritative));
     token.chatgpt_plan_type = authoritative
         .plan_type
         .clone()
@@ -1564,7 +1415,7 @@ pub(super) async fn account_catalog(
                     .as_ref()
                     .filter(|(_, observed)| observed == &revision)
                     .and_then(|(at, _)| {
-                        Some((super::server::usage(owner.limits.as_ref()?).ok()?, *at))
+                        Some((super::owner::usage(owner.limits.as_ref()?).ok()?, *at))
                     });
                 let mut summary = account_summary(&owner);
                 if let Some(reason) = reconcile_error {
@@ -2614,62 +2465,38 @@ fn recovery_interval() -> std::time::Duration {
     std::time::Duration::from_secs(60)
 }
 
-#[allow(clippy::too_many_arguments)] // Server configuration, not a request API.
-pub async fn serve(
-    state: &Path,
-    key: &Path,
-    address: SocketAddr,
-    binary: &Path,
-    read_only: bool,
-    public_url: &str,
-    sso_config: Option<&Path>,
-    metrics_token_file: Option<&Path>,
-) -> Result<()> {
-    transport::origin(public_url)?;
-    if !address.ip().is_loopback() && reqwest::Url::parse(public_url)?.scheme() != "https" {
-        bail!("network listener requires an HTTPS ingress origin");
-    }
-    let _lock = vault::lock(state, "owner.lock")?;
-    // Login records are replica-local; a shared store cannot resume or retire
-    // them, so it refuses to start beside one rather than strand its account.
-    if super::storage::StoreMode::from_env()? != super::storage::StoreMode::File
-        && (relogin::add::pending_logins(state)? || super::rename::pending(state)?)
-    {
-        bail!(
-            "pending server login or rename operations exist; finish pending logins in file mode before switching storage"
-        );
-    }
-    let configured = super::storage::runtime_store(state, key).await?;
-    // File mode deliberately keeps the central store detached: the existing
-    // vault remains the authoritative local path with no token-request cost.
-    let central = match configured {
-        CentralStore::File(_) => None,
-        store => Some(store),
-    };
-    let hydration_quarantines = if let Some(central) = central.as_ref() {
-        central.require_identity_ready().await?;
-        hydrate_accounts(state, key, central).await?
-    } else {
-        Default::default()
-    };
-    let listener = tokio::net::TcpListener::bind(address).await?;
-    users(state)?;
-    vault::devices(state)?;
-    let sso = match sso_config {
-        Some(path) => Some(Arc::new(enrollment::Sso::load(path, public_url).await?)),
-        None if address.ip().is_loopback() => None,
-        None => bail!("network server requires company SSO configuration"),
-    };
-    let imports = Arc::new(Mutex::new(()));
-    let startup_import = imports.lock().await;
+/// Configuration for starting the multi-user account server.
+pub struct ServeConfig<'a> {
+    pub state: &'a Path,
+    pub key: &'a Path,
+    pub address: SocketAddr,
+    pub binary: &'a Path,
+    pub read_only: bool,
+    pub public_url: &'a str,
+    pub sso_config: Option<&'a Path>,
+    pub metrics_token_file: Option<&'a Path>,
+}
+
+struct RecoveredOwners {
+    owners: Owners,
+    recovery_failures: usize,
+    ownership_unresolved: bool,
+}
+
+async fn recover_startup_owners(
+    config: &ServeConfig<'_>,
+    central: Option<&CentralStore>,
+    hydration_quarantines: &BTreeSet<String>,
+    startup_import: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<RecoveredOwners> {
     let mut owners = BTreeMap::new();
     let mut recovery_failures = 0;
     let mut ownership_unresolved = false;
     let mut replacements_blocked = false;
     let mut conflicting_journals = Vec::new();
-    let mut repairing = std::collections::BTreeSet::new();
-    let startup_lifecycles = if let Some(central) = central.as_ref() {
-        let ids = std::fs::read_dir(state.join("accounts"))?
+    let mut repairing = BTreeSet::new();
+    let startup_lifecycles = if let Some(central) = central {
+        let ids = std::fs::read_dir(config.state.join("accounts"))?
             .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
             .collect::<std::io::Result<Vec<_>>>()?;
         central.account_lifecycles(&ids).await?
@@ -2678,12 +2505,12 @@ pub async fn serve(
     };
     // Finish interrupted renames first: the inventory below requires each
     // directory name to match its vault alias.
-    if super::rename::recover(state, key).is_err() {
+    if super::rename::recover(config.state, config.key).is_err() {
         replacements_blocked = true;
         ownership_unresolved = true;
     }
     // Resolve all durable commits before inventorying quarantines from other accounts.
-    for entry in std::fs::read_dir(state.join("accounts"))? {
+    for entry in std::fs::read_dir(config.state.join("accounts"))? {
         let entry = entry?;
         if matches!(
             startup_lifecycles.get(entry.file_name().to_string_lossy().as_ref()),
@@ -2691,24 +2518,24 @@ pub async fn serve(
         ) {
             continue;
         }
-        if relogin::recover(&entry.path(), key).is_err() {
+        if relogin::recover(&entry.path(), config.key).is_err() {
             replacements_blocked = true;
             ownership_unresolved = true;
         }
     }
     // A saved new-account grant fences every owner it overlaps until its
     // admission resumes. An unidentified login child can hold any identity.
-    match relogin::add::recover(state, key) {
+    match relogin::add::recover(config.state, config.key) {
         Ok(reserved) => conflicting_journals.extend(reserved),
         Err(_) => {
             replacements_blocked = true;
             ownership_unresolved = true;
         }
     }
-    for entry in std::fs::read_dir(state.join("accounts"))? {
+    for entry in std::fs::read_dir(config.state.join("accounts"))? {
         let entry = entry?;
         let inventory =
-            relogin::identity_inventory(&entry.path(), key, &entry.path().join("runtime"));
+            relogin::identity_inventory(&entry.path(), config.key, &entry.path().join("runtime"));
         let journal_conflicts = inventory.journal_conflicts();
         let mut stopped = inventory.runtime == relogin::ProcessState::Stopped;
         match inventory.candidates {
@@ -2735,8 +2562,7 @@ pub async fn serve(
             }
             continue;
         }
-        let stored = inventory.saved;
-        let account_vault = match stored {
+        let account_vault = match inventory.saved {
             Ok(v)
                 if entry.file_type()?.is_dir()
                     && entry.file_name() == account_key(&v.user, &v.alias).as_str() =>
@@ -2755,7 +2581,7 @@ pub async fn serve(
                 continue;
             }
         };
-        let repair = relogin::recover(&entry.path(), key);
+        let repair = relogin::recover(&entry.path(), config.key);
         if repair.is_err() {
             replacements_blocked = true;
             ownership_unresolved = true;
@@ -2774,8 +2600,8 @@ pub async fn serve(
             // before launching one, including its initialize call.
             prepare_owner(
                 &entry.path(),
-                key,
-                read_only || pending || central.is_some(),
+                config.key,
+                config.read_only || pending || central.is_some(),
             )
         };
         let mut owner = match prepared {
@@ -2787,7 +2613,7 @@ pub async fn serve(
                     rpc: None,
                     home: entry.path().join("runtime"),
                     state: entry.path(),
-                    key: key.into(),
+                    key: config.key.into(),
                     available: false,
                     retryable_unavailable: false,
                     retry_requires_billing: false,
@@ -2808,7 +2634,7 @@ pub async fn serve(
                 }
             }
         };
-        if pending || repair.blocked || ((read_only || central.is_some()) && repair.verify) {
+        if pending || repair.blocked || ((config.read_only || central.is_some()) && repair.verify) {
             owner.available = false;
         }
         // Use the same complete identity inventory as live import and renewal.
@@ -2826,8 +2652,7 @@ pub async fn serve(
             user: owner.vault.user.clone(),
             alias: owner.vault.alias.trim().into(),
         };
-        let owner = Arc::new(Mutex::new(owner));
-        owners.insert(id, (identity, owner));
+        owners.insert(id, (identity, Arc::new(Mutex::new(owner))));
     }
     // Inventory every retained runtime before starting replacements. An unresolved
     // process could hold any seat, so do not launch against incomplete evidence.
@@ -2848,7 +2673,7 @@ pub async fn serve(
         if owner.available
             && owner.refresh_enabled
             && !repairing.contains(&account_key(&owner.vault.user, &owner.vault.alias))
-            && launch_startup_owner(&mut owner, binary, &startup_import)
+            && launch_startup_owner(&mut owner, config.binary, startup_import)
                 .await
                 .is_err()
         {
@@ -2858,7 +2683,7 @@ pub async fn serve(
         if owner.available
             && owner.refresh_enabled
             && relogin::needs_verification(&owner.state)?
-            && relogin::verify_replacement(&mut owner, binary, &startup_import)
+            && relogin::verify_replacement(&mut owner, config.binary, startup_import)
                 .await
                 .is_err()
         {
@@ -2866,50 +2691,61 @@ pub async fn serve(
             recovery_failures += 1;
         }
     }
-    drop(startup_import);
-    let registry = if let Some(central) = central.as_ref() {
-        // Convert the phase-two array snapshot to entity rows once.  After
-        // this point authorization and mutations use only per-entity rows;
-        // no pod can replace the shared registry with its local array.
-        let existing_users = central
-            .load_registry_entity_revisions("users")
-            .await?
-            .into_iter()
-            .map(|(id, _, _)| id)
-            .collect::<std::collections::BTreeSet<_>>();
-        for user in self::users(state).unwrap_or_default() {
-            if !existing_users.contains(&user.id) {
-                central
-                    .save_registry_entity_cas("users", &user.id, &serde_json::to_vec(&user)?, None)
-                    .await?;
-            }
-        }
-        for device in vault::devices(state).unwrap_or_default() {
-            // Insert-only CAS preserves an existing central row without
-            // reading a cross-tenant device snapshot during startup.
-            let _ = central
-                .save_device_entity_cas(
-                    &device.tenant,
-                    &device.id,
-                    &serde_json::to_vec(&device)?,
-                    None,
-                )
+    Ok(RecoveredOwners {
+        owners,
+        recovery_failures,
+        ownership_unresolved,
+    })
+}
+
+async fn seed_central_registry(
+    state: &Path,
+    central: Option<&CentralStore>,
+) -> Result<Option<Arc<std::sync::RwLock<RegistryState>>>> {
+    let Some(central) = central else {
+        return Ok(None);
+    };
+    // Convert the phase-two array snapshot to entity rows once. After
+    // this point authorization and mutations use only per-entity rows;
+    // no pod can replace the shared registry with its local array.
+    let existing_users = central
+        .load_registry_entity_revisions("users")
+        .await?
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect::<BTreeSet<_>>();
+    for user in self::users(state).unwrap_or_default() {
+        if !existing_users.contains(&user.id) {
+            central
+                .save_registry_entity_cas("users", &user.id, &serde_json::to_vec(&user)?, None)
                 .await?;
         }
-        let users = central_registry_users(central).await?;
-        Some(Arc::new(std::sync::RwLock::new(RegistryState {
-            users,
-            // PostgreSQL device authorization is queried per request.
-            devices: Vec::new(),
-        })))
-    } else {
-        None
-    };
-    let holder = instance_holder_id();
-    let browser_sessions_available = match central
-        .as_ref()
-        .filter(|s| s.is_shared() && sso.is_some())
-    {
+    }
+    for device in vault::devices(state).unwrap_or_default() {
+        // Insert-only CAS preserves an existing central row without
+        // reading a cross-tenant device snapshot during startup.
+        let _ = central
+            .save_device_entity_cas(
+                &device.tenant,
+                &device.id,
+                &serde_json::to_vec(&device)?,
+                None,
+            )
+            .await?;
+    }
+    let users = central_registry_users(central).await?;
+    Ok(Some(Arc::new(std::sync::RwLock::new(RegistryState {
+        users,
+        // PostgreSQL device authorization is queried per request.
+        devices: Vec::new(),
+    }))))
+}
+
+async fn probe_browser_sessions(
+    central: Option<&CentralStore>,
+    sso_configured: bool,
+) -> Result<bool> {
+    let available = match central.filter(|s| s.is_shared() && sso_configured) {
         Some(store) => match store.browser_sessions_ready().await {
             Ok(available) => available,
             Err(error) => {
@@ -2922,12 +2758,16 @@ pub async fn serve(
         },
         None => true,
     };
-    if !browser_sessions_available {
+    if !available {
         eprintln!(
             "{}",
             json!({"operation":"browser_sessions", "stage":"startup", "reason":"browser_sessions_unavailable"})
         );
     }
+    Ok(available)
+}
+
+fn validate_metrics_token_file(metrics_token_file: Option<&Path>) -> Result<()> {
     // Keep legacy launch-file validation until SAW-13160 retires deployment wiring.
     if let Some(path) = metrics_token_file {
         let bytes = vault::private_read(path)?;
@@ -2938,14 +2778,204 @@ pub async fn serve(
             bail!("metrics token must contain at least 32 visible ASCII characters");
         }
     }
+    Ok(())
+}
+
+async fn spawn_login_holder_heartbeat(
+    broker: &Broker,
+    mut holder_stop_rx: tokio::sync::oneshot::Receiver<()>,
+) -> Result<Option<tokio::task::JoinHandle<()>>> {
+    let Some(shared) = broker.central.as_ref() else {
+        return Ok(None);
+    };
+    let initial_holder = broker.login_holder();
+    shared.login_register_holder(&initial_holder).await?;
+    let holder_store = shared.clone();
+    let holder_broker = broker.clone();
+    Ok(Some(tokio::spawn(async move {
+        let mut last_renewal = std::time::Instant::now();
+        let mut holder_id = initial_holder;
+        loop {
+            tokio::select! {
+                _ = &mut holder_stop_rx => break,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                    let renewed = holder_store.login_renew_holder(&holder_id).await;
+                    if holder_renewal_lost(&renewed, last_renewal.elapsed()) {
+                        holder_broker.login_holder_live.store(false, Ordering::Release);
+                        let error = match renewed {
+                            Err(error) => format!("{error:#}"),
+                            _ => "login holder incarnation expired".into(),
+                        };
+                        eprintln!("{}", json!({"operation":"login_holder","stage":"heartbeat","reason":"lease_lost","error":error}));
+                        holder_broker.record_failure("relogin_failed", "login_holder", StatusCode::SERVICE_UNAVAILABLE);
+                        loop {
+                            tokio::select! {
+                                _ = &mut holder_stop_rx => return,
+                                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                            }
+                            let replacement = instance_holder_id();
+                            match holder_store.login_register_holder(&replacement).await {
+                                Ok(()) => {
+                                    // Give up the abandoned incarnation now, so other
+                                    // replicas can recover its operations at once.
+                                    if let Err(error) = holder_store.login_release_holder(&holder_id).await {
+                                        eprintln!("{}", json!({"operation":"login_holder","stage":"heartbeat","reason":"abandoned_release_failed","error":format!("{error:#}")}));
+                                    }
+                                    holder_broker.replace_login_holder(replacement.clone());
+                                    holder_id = replacement;
+                                    last_renewal = std::time::Instant::now();
+                                    holder_broker.login_holder_live.store(true, Ordering::Release);
+                                    eprintln!("{}", json!({"operation":"login_holder","stage":"heartbeat","reason":"lease_recovered"}));
+                                    break;
+                                }
+                                Err(error) => {
+                                    eprintln!("{}", json!({"operation":"login_holder","stage":"heartbeat","reason":"lease_recovery_retry","error":format!("{error:#}")}));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    match renewed {
+                        Ok(true) => last_renewal = std::time::Instant::now(),
+                        Ok(false) => {}
+                        Err(error) => {
+                            eprintln!("{}", json!({"operation":"login_holder","stage":"heartbeat","reason":"lease_renewal_retry","error":format!("{error:#}")}));
+                        }
+                    }
+                }
+            }
+        }
+    })))
+}
+
+fn spawn_background_recovery(broker: &Broker) -> tokio::task::JoinHandle<()> {
+    let recovery_broker = broker.clone();
+    tokio::spawn(async move {
+        if !recovery_broker.background_recovery {
+            return;
+        }
+        loop {
+            if recovery_broker.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::select! {
+                _ = recovery_broker.recovery_stop.notified() => break,
+                _ = tokio::time::sleep(recovery_interval()) => {
+                    if recovery_broker.stopping.load(Ordering::Acquire) {
+                        break;
+                    }
+                    recover_unhealthy_owners(&recovery_broker).await;
+                }
+            }
+        }
+    })
+}
+
+async fn shutdown_owners_and_holder(
+    broker: &Broker,
+    recovery_task: tokio::task::JoinHandle<()>,
+    holder_task: Option<tokio::task::JoinHandle<()>>,
+    holder_stop: tokio::sync::oneshot::Sender<()>,
+) -> Result<()> {
+    broker.recovery_stop.notify_one();
+    let _ = recovery_task.await;
+    let _drain = broker.work.clone().acquire_many_owned(128).await?;
+    let owners: Vec<_> = broker
+        .owners
+        .read()
+        .await
+        .values()
+        .map(|(_, owner)| owner.clone())
+        .collect();
+    let tasks = owners.into_iter().map(|owner| async move {
+        let mut owner = owner.lock().await;
+        if !owner.available && owner.rpc.is_none() {
+            return Ok(());
+        }
+        if let Some(rpc) = owner.rpc.as_mut() {
+            rpc.shutdown().await?;
+        }
+        owner.snapshot()?;
+        // Retain the process incarnation as evidence. A dead incarnation cannot block restart.
+        Ok::<(), anyhow::Error>(())
+    });
+    for result in futures::future::join_all(tasks).await {
+        result?;
+    }
+    if let Some(task) = holder_task {
+        let _ = holder_stop.send(());
+        task.await.context("login holder heartbeat task failed")?;
+        if let Some(shared) = broker.central.as_ref() {
+            let holder_id = broker.login_holder();
+            shared.login_release_holder(&holder_id).await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn serve(config: ServeConfig<'_>) -> Result<()> {
+    transport::origin(config.public_url)?;
+    if !config.address.ip().is_loopback()
+        && reqwest::Url::parse(config.public_url)?.scheme() != "https"
+    {
+        bail!("network listener requires an HTTPS ingress origin");
+    }
+    let _lock = vault::lock(config.state, "owner.lock")?;
+    // Login records are replica-local; a shared store cannot resume or retire
+    // them, so it refuses to start beside one rather than strand its account.
+    if super::storage::StoreMode::from_env()? != super::storage::StoreMode::File
+        && (relogin::add::pending_logins(config.state)? || super::rename::pending(config.state)?)
+    {
+        bail!(
+            "pending server login or rename operations exist; finish pending logins in file mode before switching storage"
+        );
+    }
+    let configured = super::storage::runtime_store(config.state, config.key).await?;
+    // File mode deliberately keeps the central store detached: the existing
+    // vault remains the authoritative local path with no token-request cost.
+    let central = match configured {
+        CentralStore::File(_) => None,
+        store => Some(store),
+    };
+    let hydration_quarantines = if let Some(central) = central.as_ref() {
+        central.require_identity_ready().await?;
+        hydrate_accounts(config.state, config.key, central).await?
+    } else {
+        Default::default()
+    };
+    let listener = tokio::net::TcpListener::bind(config.address).await?;
+    users(config.state)?;
+    vault::devices(config.state)?;
+    let sso = match config.sso_config {
+        Some(path) => Some(Arc::new(
+            enrollment::Sso::load(path, config.public_url).await?,
+        )),
+        None if config.address.ip().is_loopback() => None,
+        None => bail!("network server requires company SSO configuration"),
+    };
+    let imports = Arc::new(Mutex::new(()));
+    let startup_import = imports.lock().await;
+    let recovered = recover_startup_owners(
+        &config,
+        central.as_ref(),
+        &hydration_quarantines,
+        &startup_import,
+    )
+    .await?;
+    drop(startup_import);
+    let registry = seed_central_registry(config.state, central.as_ref()).await?;
+    let holder = instance_holder_id();
+    let browser_sessions_available =
+        probe_browser_sessions(central.as_ref(), sso.is_some()).await?;
+    validate_metrics_token_file(config.metrics_token_file)?;
     let broker = Broker {
         activity: Arc::default(),
-        state: state.into(),
-        key: key.into(),
-        binary: binary.into(),
-        read_only,
-        ownership_unresolved: Arc::new(AtomicBool::new(ownership_unresolved)),
-        owners: Arc::new(RwLock::new(owners)),
+        state: config.state.into(),
+        key: config.key.into(),
+        binary: config.binary.into(),
+        read_only: config.read_only,
+        ownership_unresolved: Arc::new(AtomicBool::new(recovered.ownership_unresolved)),
+        owners: Arc::new(RwLock::new(recovered.owners)),
         imports,
         sso,
         browser_sessions_available,
@@ -2995,97 +3025,17 @@ pub async fn serve(
         registry,
         central,
     };
-    let (holder_stop, mut holder_stop_rx) = tokio::sync::oneshot::channel();
-    let holder_task = if let Some(shared) = broker.central.as_ref() {
-        let initial_holder = broker.login_holder();
-        shared.login_register_holder(&initial_holder).await?;
-        let holder_store = shared.clone();
-        let holder_broker = broker.clone();
-        Some(tokio::spawn(async move {
-            let mut last_renewal = std::time::Instant::now();
-            let mut holder_id = initial_holder;
-            loop {
-                tokio::select! {
-                    _ = &mut holder_stop_rx => break,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                        let renewed = holder_store.login_renew_holder(&holder_id).await;
-                        if holder_renewal_lost(&renewed, last_renewal.elapsed()) {
-                            holder_broker.login_holder_live.store(false, Ordering::Release);
-                            let error = match renewed {
-                                Err(error) => format!("{error:#}"),
-                                _ => "login holder incarnation expired".into(),
-                            };
-                            eprintln!("{}", json!({"operation":"login_holder","stage":"heartbeat","reason":"lease_lost","error":error}));
-                            holder_broker.record_failure("relogin_failed", "login_holder", StatusCode::SERVICE_UNAVAILABLE);
-                            loop {
-                                tokio::select! {
-                                    _ = &mut holder_stop_rx => return,
-                                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
-                                }
-                                let replacement = instance_holder_id();
-                                match holder_store.login_register_holder(&replacement).await {
-                                    Ok(()) => {
-                                        // Give up the abandoned incarnation now, so other
-                                        // replicas can recover its operations at once.
-                                        if let Err(error) = holder_store.login_release_holder(&holder_id).await {
-                                            eprintln!("{}", json!({"operation":"login_holder","stage":"heartbeat","reason":"abandoned_release_failed","error":format!("{error:#}")}));
-                                        }
-                                        holder_broker.replace_login_holder(replacement.clone());
-                                        holder_id = replacement;
-                                        last_renewal = std::time::Instant::now();
-                                        holder_broker.login_holder_live.store(true, Ordering::Release);
-                                        eprintln!("{}", json!({"operation":"login_holder","stage":"heartbeat","reason":"lease_recovered"}));
-                                        break;
-                                    }
-                                    Err(error) => {
-                                        eprintln!("{}", json!({"operation":"login_holder","stage":"heartbeat","reason":"lease_recovery_retry","error":format!("{error:#}")}));
-                                    }
-                                }
-                            }
-                            continue;
-                        }
-                        match renewed {
-                            Ok(true) => last_renewal = std::time::Instant::now(),
-                            Ok(false) => {}
-                            Err(error) => {
-                                eprintln!("{}", json!({"operation":"login_holder","stage":"heartbeat","reason":"lease_renewal_retry","error":format!("{error:#}")}));
-                            }
-                        }
-                    }
-                }
-            }
-        }))
-    } else {
-        None
-    };
-    for _ in 0..recovery_failures {
+    let (holder_stop, holder_stop_rx) = tokio::sync::oneshot::channel();
+    let holder_task = spawn_login_holder_heartbeat(&broker, holder_stop_rx).await?;
+    for _ in 0..recovered.recovery_failures {
         broker.record_failure(
             "recovery_failed",
             "startup",
             StatusCode::SERVICE_UNAVAILABLE,
         );
     }
-    let recovery_broker = broker.clone();
-    let recovery_task = tokio::spawn(async move {
-        if !recovery_broker.background_recovery {
-            return;
-        }
-        loop {
-            if recovery_broker.stopping.load(Ordering::Acquire) {
-                break;
-            }
-            tokio::select! {
-                _ = recovery_broker.recovery_stop.notified() => break,
-                _ = tokio::time::sleep(recovery_interval()) => {
-                    if recovery_broker.stopping.load(Ordering::Acquire) {
-                        break;
-                    }
-                    recover_unhealthy_owners(&recovery_broker).await;
-                }
-            }
-        }
-    });
-    let app = enrollment::routes(api_routes().merge(super::dashboard::routes(public_url)))
+    let recovery_task = spawn_background_recovery(&broker);
+    let app = enrollment::routes(api_routes().merge(super::dashboard::routes(config.public_url)))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(middleware::from_fn_with_state(broker.clone(), observe))
         .with_state(broker.clone());
@@ -3110,40 +3060,7 @@ pub async fn serve(
             }
         })
         .await?;
-    broker.recovery_stop.notify_one();
-    let _ = recovery_task.await;
-    let _drain = broker.work.clone().acquire_many_owned(128).await?;
-    let owners: Vec<_> = broker
-        .owners
-        .read()
-        .await
-        .values()
-        .map(|(_, owner)| owner.clone())
-        .collect();
-    let tasks = owners.into_iter().map(|owner| async move {
-        let mut owner = owner.lock().await;
-        if !owner.available && owner.rpc.is_none() {
-            return Ok(());
-        }
-        if let Some(rpc) = owner.rpc.as_mut() {
-            rpc.shutdown().await?;
-        }
-        owner.snapshot()?;
-        // Retain the process incarnation as evidence. A dead incarnation cannot block restart.
-        Ok::<(), anyhow::Error>(())
-    });
-    for result in futures::future::join_all(tasks).await {
-        result?;
-    }
-    if let Some(task) = holder_task {
-        let _ = holder_stop.send(());
-        task.await.context("login holder heartbeat task failed")?;
-        if let Some(shared) = broker.central.as_ref() {
-            let holder_id = broker.login_holder();
-            shared.login_release_holder(&holder_id).await?;
-        }
-    }
-    Ok(())
+    shutdown_owners_and_holder(&broker, recovery_task, holder_task, holder_stop).await
 }
 
 fn background_recovery_enabled() -> bool {

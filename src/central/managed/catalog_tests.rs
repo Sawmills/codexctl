@@ -1,5 +1,5 @@
 use super::*;
-use crate::central::server::TokenResponse;
+use crate::central::owner::TokenResponse;
 use crate::central::storage::test_support::bootstrap;
 use std::{sync::atomic::AtomicUsize, time::Duration};
 
@@ -481,20 +481,20 @@ async fn deferred_recovery_does_not_reopen_a_newer_owner_fence() {
         let mut owner = owner_ref.lock().await;
         owner.fence(false);
     }
-    settle_background_recovery(
-        owner_ref.clone(),
-        fixture.broker.settlements.clone(),
-        None,
-        None,
-        None,
+    settle_background_recovery(BackgroundRecovery {
+        owner_ref: owner_ref.clone(),
+        settlements: fixture.broker.settlements.clone(),
+        central: None,
+        lease: None,
+        lease_window: None,
         before,
-        SettlementRecovery::Available,
-        0,
+        recovery: SettlementRecovery::Available,
+        recovery_generation: 0,
         permit,
         renew_done,
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )
+        renew_task: None,
+        stopping: Arc::new(AtomicBool::new(false)),
+    })
     .await;
     assert!(!owner_ref.lock().await.available);
     assert!(permits.try_acquire().is_ok());
@@ -543,20 +543,20 @@ async fn rejected_shared_settlement_releases_lease_and_shutdown_permit() {
             let renew_done = Arc::new(AtomicBool::new(false));
             tokio::time::timeout(
                 Duration::from_secs(3),
-                settle_background_recovery(
-                    owner_ref.clone(),
-                    fixture.broker.settlements.clone(),
-                    Some(central.clone()),
-                    Some(lease.clone()),
-                    None,
+                settle_background_recovery(BackgroundRecovery {
+                    owner_ref: owner_ref.clone(),
+                    settlements: fixture.broker.settlements.clone(),
+                    central: Some(central.clone()),
+                    lease: Some(lease.clone()),
+                    lease_window: None,
                     before,
-                    SettlementRecovery::Available,
-                    0,
+                    recovery: SettlementRecovery::Available,
+                    recovery_generation: 0,
                     permit,
-                    renew_done.clone(),
-                    None,
-                    Arc::new(AtomicBool::new(stopping)),
-                ),
+                    renew_done: renew_done.clone(),
+                    renew_task: None,
+                    stopping: Arc::new(AtomicBool::new(stopping)),
+                }),
             )
             .await
             .expect("definitive rejection must finish settlement, including shutdown");

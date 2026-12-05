@@ -188,7 +188,7 @@ impl Fixture {
         &self,
         user: &str,
         alias: &str,
-    ) -> Arc<tokio::sync::Mutex<crate::central::server::Owner>> {
+    ) -> Arc<tokio::sync::Mutex<crate::central::owner::Owner>> {
         self.broker.owners.read().await[&account_key(user, alias)]
             .1
             .clone()

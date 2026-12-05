@@ -393,7 +393,7 @@ impl Rpc {
                 == Some("chatgpt")
             && response
                 .get("result")
-                .and_then(super::server::supported_native_routing)
+                .and_then(super::owner::supported_native_routing)
                 .is_some()
         {
             self.verified_login = true;

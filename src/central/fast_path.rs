@@ -2,7 +2,7 @@
 //! credential without the account lease or a native child. Ordinary clients
 //! require fresh evidence for that revision's billing and routing. The opt-in
 //! canary policy can return the token with those facts explicitly unknown.
-use super::server::{TokenRequest, TokenResponse};
+use super::owner::{TokenRequest, TokenResponse};
 use crate::api;
 use serde_json::Value;
 use std::{

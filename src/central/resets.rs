@@ -1,5 +1,5 @@
 //! Reset inventory and durable redemption. Credentials remain with the refresh owner.
-use super::{managed::Broker, server::TokenRequest};
+use super::{managed::Broker, owner::TokenRequest};
 use crate::api;
 use anyhow::{Context, Result};
 use axum::{
@@ -476,7 +476,7 @@ impl Journal {
 impl Reader {
     async fn redeem(
         &self,
-        owner: &mut super::server::Owner,
+        owner: &mut super::owner::Owner,
         request: &Redemption,
     ) -> Result<api::ConsumeResetResponse> {
         let path = owner.state.join("reset-redemptions.json");
@@ -511,17 +511,17 @@ impl Reader {
                 .tokens(token_request)
                 .await
                 .map_err(|error| match error {
-                    super::server::TokenFailure::Unavailable(error)
-                    | super::server::TokenFailure::Retryable(error) => {
+                    super::owner::TokenFailure::Unavailable(error)
+                    | super::owner::TokenFailure::Retryable(error) => {
                         error.context("refresh owner token request failed")
                     }
-                    super::server::TokenFailure::AccountMismatch => {
+                    super::owner::TokenFailure::AccountMismatch => {
                         anyhow::anyhow!("refresh owner account mismatch")
                     }
-                    super::server::TokenFailure::RefreshDisabled => {
+                    super::owner::TokenFailure::RefreshDisabled => {
                         anyhow::anyhow!("refresh owner is disabled")
                     }
-                    super::server::TokenFailure::UnsupportedRouting => {
+                    super::owner::TokenFailure::UnsupportedRouting => {
                         anyhow::anyhow!("refresh owner workspace routing is unsupported")
                     }
                 })?;

@@ -370,18 +370,18 @@ async fn execute(cli: Cli) -> anyhow::Result<()> {
             metrics_token_file,
         } => {
             if state.join("users.json").exists() {
-                central::managed::serve(
-                    &state,
-                    &key_file,
-                    listen,
-                    &codex_bin,
+                central::managed::serve(central::managed::ServeConfig {
+                    state: &state,
+                    key: &key_file,
+                    address: listen,
+                    binary: &codex_bin,
                     read_only,
-                    public_url
+                    public_url: public_url
                         .as_deref()
                         .ok_or_else(|| anyhow::anyhow!("managed server requires --public-url"))?,
-                    sso_config.as_deref(),
-                    metrics_token_file.as_deref(),
-                )
+                    sso_config: sso_config.as_deref(),
+                    metrics_token_file: metrics_token_file.as_deref(),
+                })
                 .await?;
             } else {
                 if public_url.is_some() || sso_config.is_some() || metrics_token_file.is_some() {

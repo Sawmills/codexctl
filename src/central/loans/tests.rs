@@ -408,7 +408,7 @@ fn a_model_specific_window_counts_for_the_backoff() {
 
 #[test]
 fn native_usage_claims_no_all_window_maximum() {
-    let usage = crate::central::server::usage(&serde_json::json!({
+    let usage = crate::central::owner::usage(&serde_json::json!({
         "rateLimits": {"primary": {"usedPercent": 20.0, "windowDurationMins": 300}}
     }))
     .unwrap();

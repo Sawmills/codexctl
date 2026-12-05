@@ -54,7 +54,7 @@ impl IdentityInventory {
     pub fn journal_conflicts(&self) -> bool {
         match (&self.saved, &self.journal) {
             (Ok(saved), Ok(Some(auth))) => {
-                super::super::server::validate_owned_identity(&saved.auth, auth).is_err()
+                super::super::owner::validate_owned_identity(&saved.auth, auth).is_err()
             }
             (_, Ok(None)) => false,
             _ => true,
@@ -216,7 +216,7 @@ impl IdentityInventory {
             bail!("server account changed after inventory");
         }
         let journal = self.journal?.context("refresh journal is absent")?;
-        super::super::server::validate_owned_identity(&saved.auth, &journal)?;
+        super::super::owner::validate_owned_identity(&saved.auth, &journal)?;
         if let Some(identities) = identities {
             let identity = self
                 .state
@@ -294,7 +294,7 @@ fn admit_candidate(
     if kind == AdmissionKind::Migration {
         // A new grant must preserve every known login claim before it
         // can retire a quarantine, even when no server account exists.
-        super::super::server::validate_owned_identity(&candidate.auth, auth)
+        super::super::owner::validate_owned_identity(&candidate.auth, auth)
             .map_err(|_| AdmissionDenied::IdentityConflict)?;
     }
     admission.quarantine_repair = true;

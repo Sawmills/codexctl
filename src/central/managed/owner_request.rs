@@ -6,8 +6,8 @@ mod renewal;
 
 use super::*;
 use crate::central::{
+    owner::{billing_class, supported_native_routing, usage},
     rpc::RoutingPolicyError,
-    server::{billing_class, supported_native_routing, usage},
 };
 
 const NATIVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -572,25 +572,41 @@ async fn abandon_background_recovery(
     drop(permit);
 }
 
+/// Owned state transferred to deferred background settlement for a refresh owner.
+pub(super) struct BackgroundRecovery {
+    pub(super) owner_ref: Arc<Mutex<Owner>>,
+    pub(super) settlements: Arc<Settlements>,
+    pub(super) central: Option<CentralStore>,
+    pub(super) lease: Option<crate::central::storage::Lease>,
+    pub(super) lease_window: Option<Arc<LeaseWindow>>,
+    pub(super) before: Vault,
+    pub(super) recovery: SettlementRecovery,
+    pub(super) recovery_generation: u64,
+    pub(super) permit: tokio::sync::OwnedSemaphorePermit,
+    pub(super) renew_done: Arc<AtomicBool>,
+    pub(super) renew_task: Option<tokio::task::JoinHandle<()>>,
+    pub(super) stopping: Arc<AtomicBool>,
+}
+
 /// Keep a recovery lease until the stopped child has been settled and its
 /// credentials are durably published. The work permit is held by the caller
 /// or transferred to this task, so shutdown drains this work instead of
 /// cancelling it.
-#[allow(clippy::too_many_arguments)] // Recovery state is explicit at this boundary.
-pub(super) async fn settle_background_recovery(
-    owner_ref: Arc<Mutex<Owner>>,
-    settlements: Arc<Settlements>,
-    central: Option<CentralStore>,
-    lease: Option<crate::central::storage::Lease>,
-    lease_window: Option<Arc<LeaseWindow>>,
-    before: Vault,
-    recovery: SettlementRecovery,
-    recovery_generation: u64,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    renew_done: Arc<AtomicBool>,
-    renew_task: Option<tokio::task::JoinHandle<()>>,
-    stopping: Arc<AtomicBool>,
-) {
+pub(super) async fn settle_background_recovery(task: BackgroundRecovery) {
+    let BackgroundRecovery {
+        owner_ref,
+        settlements,
+        central,
+        lease,
+        lease_window,
+        before,
+        recovery,
+        recovery_generation,
+        permit,
+        renew_done,
+        renew_task,
+        stopping,
+    } = task;
     let _settlement = settlements.mark(&owner_ref);
     let mut settlement = BackgroundSettlement::default();
     loop {
@@ -866,12 +882,7 @@ async fn lock_token_owner(owner: &Mutex<Owner>) -> tokio::sync::MutexGuard<'_, O
     owner
 }
 
-pub(super) async fn token(
-    State(broker): State<Broker>,
-    headers: HeaderMap,
-    body: Result<Json<TokenRequest>, axum::extract::rejection::JsonRejection>,
-) -> Result<Response, HttpError> {
-    let device = broker.authorize(&headers).await?;
+fn parse_session_id<'a>(broker: &Broker, headers: &'a HeaderMap) -> Result<&'a str, HttpError> {
     let session_id = match headers.get("x-codexctl-session") {
         Some(value) => value
             .to_str()
@@ -880,150 +891,80 @@ pub(super) async fn token(
             .ok_or_else(|| broker.error(StatusCode::BAD_REQUEST, "invalid_session_id"))?,
         None => "default",
     };
-    let session_id = if session_id.is_empty() {
+    Ok(if session_id.is_empty() {
         "default"
     } else {
         session_id
-    };
-    let Json(request) =
-        body.map_err(|_| broker.error(StatusCode::BAD_REQUEST, "invalid_request"))?;
-    let alias = request
-        .alias
-        .as_deref()
-        .ok_or_else(|| broker.error(StatusCode::BAD_REQUEST, "alias_required"))?;
-    // A borrowed reference resolves only through an active grant (ADR 0004).
-    let borrowed = if alias.contains('/') {
-        Some(
-            broker
-                .borrowed_owner(&device, alias, request.loan_id.as_deref())
-                .await?,
-        )
-    } else {
-        None
-    };
-    let owner = match borrowed.as_ref() {
-        Some(borrowed) => borrowed.owner.clone(),
-        None => broker.owner(&device, alias).await?,
-    };
-    let policy = fast_path::Policy::configured();
-    let vault_fast = policy == fast_path::Policy::Vault && broker.shared_store().is_some();
-    // Canary reads must see a local fence as a refusal, never a reason to
-    // initialize native during on-demand recovery.
-    if !vault_fast && broker.on_demand_recovery() {
-        let worker = broker.clone();
-        let owner_ref = owner.clone();
-        let account_id = request.account_id.clone();
-        // Detached work retains its permit and settles native refreshes even
-        // when the requesting client disconnects.
-        tokio::spawn(async move {
-            let permit = worker
+    })
+}
+
+async fn maybe_recover_owner_on_demand(
+    broker: &Broker,
+    owner: &Arc<Mutex<Owner>>,
+    account_id: Option<String>,
+) -> Result<(), HttpError> {
+    let worker = broker.clone();
+    let owner_ref = owner.clone();
+    // Detached work retains its permit and settles native refreshes even
+    // when the requesting client disconnects.
+    tokio::spawn(async move {
+        let permit = worker
+            .settlements
+            .admit(&owner_ref, worker.work.clone().acquire_owned())
+            .await
+            .map_err(|_| worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?
+            .map_err(|_| worker.error(StatusCode::SERVICE_UNAVAILABLE, "server_stopping"))?;
+        {
+            let owner = worker
                 .settlements
-                .admit(&owner_ref, worker.work.clone().acquire_owned())
+                .admit(&owner_ref, lock_token_owner(&owner_ref))
                 .await
-                .map_err(|_| worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?
-                .map_err(|_| worker.error(StatusCode::SERVICE_UNAVAILABLE, "server_stopping"))?;
-            {
-                let owner = worker
-                    .settlements
-                    .admit(&owner_ref, lock_token_owner(&owner_ref))
-                    .await
-                    .map_err(|_| {
-                        worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
-                    })?;
-                owner
-                    .validate_account_id(account_id.as_deref())
-                    .map_err(|failure| worker.owner_failure(failure))?;
-                if owner.available || !owner.retryable_unavailable || owner.routing_refused {
-                    return Ok(());
-                }
-            }
-            drop(permit);
-            recover_owners(&worker, Some(owner_ref)).await;
-            Ok::<_, HttpError>(())
-        })
-        .await
-        .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))??;
-    }
-    // The fast path and the lease wait run only behind the flag, in
-    // PostgreSQL mode. Dual and file mode keep today's path.
-    let fast_on = (fast_path::enabled() || vault_fast) && broker.shared_store().is_some();
-    // The account, user, and alias the committed row must carry.
-    let (fast_account, fast_user, fast_alias) = match borrowed.as_ref() {
-        Some(borrowed) => (
-            borrowed.grant.account_id.clone(),
-            borrowed.grant.lender.clone(),
-            borrowed.grant.alias.clone(),
-        ),
-        None => (
-            account_key(&device.user, alias.trim()),
-            device.user.clone(),
-            alias.trim().to_owned(),
-        ),
-    };
-    let template = request;
-    let mut try_fast = fast_on;
-    let mut busy_owner = false;
-    let mut wait: Option<(tokio::time::Instant, tokio::time::Instant)> = None;
-    let (mut token, alias, account_id) = loop {
-        if try_fast {
-            let result = fast_token(
-                &broker,
-                LocalOwner::Probe(&owner),
-                &fast_account,
-                &fast_user,
-                &fast_alias,
-                &template,
-                policy,
-            )
-            .await;
-            fast_path::record(result.as_ref().map(|_| ()).map_err(|miss| *miss));
-            match result {
-                Err(fast_path::Miss::Removed) => {
-                    if let Ok(mut held) = owner.try_lock() {
-                        // No lease is acquired and no new native work is admitted.
-                        // A busy leased operation observes the same tombstone via
-                        // its renewal/write fences before publishing a response.
-                        stop_removed_owner(&mut held).await.map_err(|_| {
-                            broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
-                        })?;
-                    }
-                    return Err(broker.error(StatusCode::NOT_FOUND, "account_removed"));
-                }
-                Ok((token, alias)) => {
-                    if let Some((started, _)) = wait {
-                        fast_path::Wait::Committed.record(started.elapsed());
-                    }
-                    break (token, alias, fast_account.clone());
-                }
-                Err(miss) if vault_fast && miss != fast_path::Miss::Expiring => {
-                    return Err(broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"));
-                }
-                Err(miss) => busy_owner = miss == fast_path::Miss::Busy,
+                .map_err(|_| worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?;
+            owner
+                .validate_account_id(account_id.as_deref())
+                .map_err(|failure| worker.owner_failure(failure))?;
+            if owner.available || !owner.retryable_unavailable || owner.routing_refused {
+                return Ok(());
             }
         }
-        let permit = broker
-            .settlements
-            .admit(&owner, broker.work.clone().acquire_owned())
-            .await
-            .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?
-            .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "server_stopping"))?;
-        let worker = broker.clone();
-        let owner_ref = owner.clone();
-        // A borrowed request names the lender's alias through its grant.
-        let lender_alias = borrowed
-            .as_ref()
-            .map(|borrowed| borrowed.grant.alias.clone());
-        let mut request = template.clone();
-        let requesting_device = device.id.clone();
-        // A request that found the owner busy re-checks under its lock.
-        let fast_locked = (busy_owner || vault_fast)
-            .then(|| (fast_account.clone(), fast_user.clone(), fast_alias.clone()));
-        busy_owner = false;
-        let busy = Arc::new(StdMutex::new(None::<(String, i64)>));
-        let busy_slot = busy.clone();
-        let attempt = tokio::spawn(async move {
-        let admission = async { if worker.shared_store().is_some()
-        {
+        drop(permit);
+        recover_owners(&worker, Some(owner_ref)).await;
+        Ok::<_, HttpError>(())
+    })
+    .await
+    .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?
+}
+
+struct LeasedTokenAttempt {
+    worker: Broker,
+    owner_ref: Arc<Mutex<Owner>>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    lender_alias: Option<String>,
+    request: TokenRequest,
+    requesting_device: String,
+    fast_locked: Option<(String, String, String)>,
+    policy: fast_path::Policy,
+    vault_fast: bool,
+    busy_slot: Arc<StdMutex<Option<(String, i64)>>>,
+}
+
+async fn execute_leased_token_attempt(
+    attempt: LeasedTokenAttempt,
+) -> Result<(TokenResponse, String, String), HttpError> {
+    let LeasedTokenAttempt {
+        worker,
+        owner_ref,
+        permit,
+        lender_alias,
+        mut request,
+        requesting_device,
+        fast_locked,
+        policy,
+        vault_fast,
+        busy_slot,
+    } = attempt;
+    let admission = async {
+        if worker.shared_store().is_some() {
             loop {
                 let imports = worker.imports.lock().await;
                 if let Ok(owner) = owner_ref.try_lock() {
@@ -1041,587 +982,595 @@ pub(super) async fn token(
             }
         } else {
             (None, lock_token_owner(&owner_ref).await)
-        }};
-        let (import_guard, mut owner) = worker.settlements.admit(&owner_ref, admission)
-            .await.map_err(|_| worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?;
-        // A rename can re-key this owner while the request waits for its lock.
-        // The old alias must never be served once the rename committed.
-        let requested = request.alias.as_deref().unwrap_or_default().trim();
-        match lender_alias.as_deref() {
-            // A rename of a lent account ends the borrower's access here.
-            Some(expected) if !owner.vault.alias.trim().eq_ignore_ascii_case(expected) => {
-                return Err(worker.error(StatusCode::FORBIDDEN, "loan_ended"));
-            }
-            Some(_) => {}
-            None if !owner.vault.alias.trim().eq_ignore_ascii_case(requested) => {
-                return Err(
-                    crate::central::rename::renamed_error(&worker, &owner.vault.user, requested)
-                        .unwrap_or_else(|| {
-                            worker.error(StatusCode::NOT_FOUND, "account_not_found")
-                        }),
-                );
-            }
-            None => {}
         }
-        let account_id = account_key(&owner.vault.user, &owner.vault.alias);
-        if worker.shared_store().is_some()
-        {
-            reconcile_owner_from_central(&worker, &mut owner, &account_id).await?;
+    };
+    let (import_guard, mut owner) = worker
+        .settlements
+        .admit(&owner_ref, admission)
+        .await
+        .map_err(|_| worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?;
+    // A rename can re-key this owner while the request waits for its lock.
+    // The old alias must never be served once the rename committed.
+    let requested = request.alias.as_deref().unwrap_or_default().trim();
+    match lender_alias.as_deref() {
+        // A rename of a lent account ends the borrower's access here.
+        Some(expected) if !owner.vault.alias.trim().eq_ignore_ascii_case(expected) => {
+            return Err(worker.error(StatusCode::FORBIDDEN, "loan_ended"));
         }
-        if !owner.vault.verified {
+        Some(_) => {}
+        None if !owner.vault.alias.trim().eq_ignore_ascii_case(requested) => {
+            return Err(crate::central::rename::renamed_error(
+                &worker,
+                &owner.vault.user,
+                requested,
+            )
+            .unwrap_or_else(|| worker.error(StatusCode::NOT_FOUND, "account_not_found")));
+        }
+        None => {}
+    }
+    let account_id = account_key(&owner.vault.user, &owner.vault.alias);
+    if worker.shared_store().is_some() {
+        reconcile_owner_from_central(&worker, &mut owner, &account_id).await?;
+    }
+    if !owner.vault.verified {
+        return Err(worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"));
+    }
+    owner
+        .validate_account_id(request.account_id.as_deref())
+        .map_err(|failure| worker.owner_failure(failure))?;
+    if !owner.available {
+        let mut error = worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable");
+        if worker.on_demand_recovery() && owner.retryable_unavailable && !owner.routing_refused {
+            error.retry_after = owner.on_demand_retry_after();
+        }
+        return Err(error);
+    }
+    // Under the owner lock the local fence is visible, so a request that
+    // found the owner busy may still be served without the lease.
+    if let Some((fast_account, fast_user, fast_alias)) = fast_locked.as_ref()
+        && !owner.routing_refused
+    {
+        let result = fast_token(
+            &worker,
+            LocalOwner::Locked(&owner),
+            fast_account,
+            fast_user,
+            fast_alias,
+            &request,
+            policy,
+        )
+        .await;
+        fast_path::record(result.as_ref().map(|_| ()).map_err(|miss| *miss));
+        if matches!(result, Err(fast_path::Miss::Removed)) {
+            stop_removed_owner(&mut owner)
+                .await
+                .map_err(|_| worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?;
+            return Err(worker.error(StatusCode::NOT_FOUND, "account_removed"));
+        } else if let Ok((token, alias)) = result {
+            return Ok((token, alias, account_id));
+        } else if vault_fast && !matches!(result, Err(fast_path::Miss::Expiring)) {
             return Err(worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"));
         }
-        owner
-            .validate_account_id(request.account_id.as_deref())
-            .map_err(|failure| worker.owner_failure(failure))?;
-        if !owner.available {
-            let mut error = worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable");
-            if worker.on_demand_recovery() && owner.retryable_unavailable && !owner.routing_refused {
-                error.retry_after = owner.on_demand_retry_after();
-            }
-            return Err(error);
-        }
-        // Under the owner lock the local fence is visible, so a request that
-        // found the owner busy may still be served without the lease.
-        if let Some((fast_account, fast_user, fast_alias)) = fast_locked.as_ref()
-            && !owner.routing_refused
-        {
-            let result = fast_token(
-                &worker,
-                LocalOwner::Locked(&owner),
-                fast_account,
-                fast_user,
-                fast_alias,
-                &request,
-                policy,
+    }
+    // `account/read` may refresh even without a forced request. Every
+    // PostgreSQL token path therefore takes the account lease before
+    // invoking the native owner or persisting its result.
+    let lease = if let Some(central) = worker.central.as_ref() {
+        // Ensure the FK target exists before the first request after cutover
+        // or a locally imported account.
+        worker
+            .ensure_owner_record(&mut owner)
+            .await
+            .map_err(|error| worker.storage_admission_failure(error))?;
+        match central
+            .acquire_lease(
+                &account_id,
+                &worker.holder_id,
+                std::time::Duration::from_secs(120),
             )
-            .await;
-            fast_path::record(result.as_ref().map(|_| ()).map_err(|miss| *miss));
-            if matches!(result, Err(fast_path::Miss::Removed)) {
+            .await
+        {
+            Ok(lease) => Some(lease),
+            Err(error) if error.is::<crate::central::storage::AccountRemoved>() => {
                 stop_removed_owner(&mut owner).await.map_err(|_| {
                     worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
                 })?;
+                return Err(worker.storage_admission_failure(error));
+            }
+            Err(_) => {
+                // A lease loser drops its locks and permit and waits for
+                // the holder outside this task. It counts no failure yet.
+                if fast_path::enabled()
+                    && central.is_shared()
+                    && central
+                        .lease_held_elsewhere(&account_id, &worker.holder_id)
+                        .await
+                        .unwrap_or(false)
+                    && let Ok(mut slot) = busy_slot.lock()
+                {
+                    *slot = Some((account_id.clone(), owner.vault.revision));
+                    return Err(HttpError {
+                        retry_after: None,
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        reason: "refresh_in_progress",
+                        alias: None,
+                    });
+                }
+                return Err(worker.error(StatusCode::SERVICE_UNAVAILABLE, "refresh_in_progress"));
+            }
+        }
+    } else {
+        None
+    };
+    let reconciled = if lease.is_some() && worker.shared_store().is_some() {
+        match reconcile_owner_from_central(&worker, &mut owner, &account_id).await {
+            Ok(changed) => changed,
+            Err(error) => {
+                if let (Some(central), Some(lease)) = (worker.central.as_ref(), lease.as_ref()) {
+                    let _ = central.release_lease(lease).await;
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        false
+    };
+    if reconciled {
+        request.previous_revision = None;
+    }
+    // A different lease holder may have refreshed while this request
+    // waited. Recheck the committed token before initializing native.
+    if vault_fast {
+        let result = fast_token(
+            &worker,
+            LocalOwner::Locked(&owner),
+            &account_id,
+            &owner.vault.user,
+            &owner.vault.alias,
+            &request,
+            policy,
+        )
+        .await;
+        match result {
+            Err(fast_path::Miss::Expiring) => {}
+            Err(fast_path::Miss::Removed) => {
+                stop_removed_owner(&mut owner).await.map_err(|_| {
+                    worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
+                })?;
+                if let (Some(central), Some(lease)) = (worker.central.as_ref(), lease.as_ref()) {
+                    let _ = central.release_lease(lease).await;
+                }
                 return Err(worker.error(StatusCode::NOT_FOUND, "account_removed"));
-            } else if let Ok((token, alias)) = result {
-                return Ok((token, alias, account_id));
-            } else if vault_fast && !matches!(result, Err(fast_path::Miss::Expiring)) {
-                return Err(worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"));
             }
-        }
-        // `account/read` may refresh even without a forced request. Every
-        // PostgreSQL token path therefore takes the account lease before
-        // invoking the native owner or persisting its result.
-        let lease = if let Some(central) = worker.central.as_ref() {
-            // Ensure the FK target exists before the first request after cutover
-            // or a locally imported account.
-            worker
-                .ensure_owner_record(&mut owner)
-                .await
-                .map_err(|error| worker.storage_admission_failure(error))?;
-            match central
-                .acquire_lease(
-                    &account_id,
-                    &worker.holder_id,
-                    std::time::Duration::from_secs(120),
-                )
-                .await
-            {
-                Ok(lease) => Some(lease),
-                Err(error) if error.is::<crate::central::storage::AccountRemoved>() => {
-                    stop_removed_owner(&mut owner).await.map_err(|_| {
-                        worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
+            result => {
+                if let (Some(central), Some(lease)) = (worker.central.as_ref(), lease.as_ref()) {
+                    central.release_lease(lease).await.map_err(|_| {
+                        worker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed")
                     })?;
-                    return Err(worker.storage_admission_failure(error));
                 }
-                Err(_) => {
-                    // A lease loser drops its locks and permit and waits for
-                    // the holder outside this task. It counts no failure yet.
-                    if fast_path::enabled()
-                        && central.is_shared()
-                        && central
-                            .lease_held_elsewhere(&account_id, &worker.holder_id)
-                            .await
-                            .unwrap_or(false)
-                        && let Ok(mut slot) = busy_slot.lock()
-                    {
-                        *slot = Some((account_id.clone(), owner.vault.revision));
-                        return Err(HttpError {
-                            retry_after: None,
-                            status: StatusCode::SERVICE_UNAVAILABLE,
-                            reason: "refresh_in_progress",
-                            alias: None,
-                        });
-                    }
-                    return Err(worker.error(StatusCode::SERVICE_UNAVAILABLE, "refresh_in_progress"));
-                }
-            }
-        } else {
-            None
-        };
-        let reconciled = if lease.is_some()
-            && worker.shared_store().is_some()
-        {
-            match reconcile_owner_from_central(&worker, &mut owner, &account_id).await {
-                Ok(changed) => changed,
-                Err(error) => {
-                    if let (Some(central), Some(lease)) = (worker.central.as_ref(), lease.as_ref())
-                    {
-                        let _ = central.release_lease(lease).await;
-                    }
-                    return Err(error);
-                }
-            }
-        } else {
-            false
-        };
-        if reconciled {
-            request.previous_revision = None;
-        }
-        // A different lease holder may have refreshed while this request
-        // waited. Recheck the committed token before initializing native.
-        if vault_fast {
-            let result = fast_token(
-                &worker,
-                LocalOwner::Locked(&owner),
-                &account_id,
-                &owner.vault.user,
-                &owner.vault.alias,
-                &request,
-                policy,
-            ).await;
-            match result {
-                Err(fast_path::Miss::Expiring) => {}
-                Err(fast_path::Miss::Removed) => {
-                    stop_removed_owner(&mut owner).await.map_err(|_| {
+                return result
+                    .map(|(token, alias)| (token, alias, account_id))
+                    .map_err(|_| {
                         worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
-                    })?;
-                    if let (Some(central), Some(lease)) = (worker.central.as_ref(), lease.as_ref()) {
-                        let _ = central.release_lease(lease).await;
-                    }
-                    return Err(worker.error(StatusCode::NOT_FOUND, "account_removed"));
-                }
-                result => {
-                    if let (Some(central), Some(lease)) = (worker.central.as_ref(), lease.as_ref()) {
-                        central.release_lease(lease).await.map_err(|_| {
-                            worker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed")
-                        })?;
-                    }
-                    return result.map(|(token, alias)| (token, alias, account_id))
-                        .map_err(|_| worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"));
-                }
+                    });
             }
         }
-        let renew_lost = Arc::new(AtomicBool::new(false));
-        let lease_signal = Arc::new(Notify::new());
-        let lease_window = lease.as_ref().map(|_| Arc::new(LeaseWindow {
+    }
+    let renew_lost = Arc::new(AtomicBool::new(false));
+    let lease_signal = Arc::new(Notify::new());
+    let lease_window = lease.as_ref().map(|_| {
+        Arc::new(LeaseWindow {
             deadline: Arc::new(Mutex::new(std::time::Instant::now() + IMPORT_LEASE_TTL)),
             lost: renew_lost.clone(),
             signal: lease_signal.clone(),
-        }));
-        let renew_task = match (worker.central.clone(), lease.clone()) {
-            (Some(central), Some(lease)) => {
-                let lost = renew_lost.clone();
-                let window = lease_window.clone().expect("token lease window");
-                Some(tokio::spawn(async move {
-                    loop {
-                        let remaining = window.deadline.lock().await.saturating_duration_since(std::time::Instant::now());
-                        if remaining <= IMPORT_LEASE_SAFETY_MARGIN {
+        })
+    });
+    let renew_task = match (worker.central.clone(), lease.clone()) {
+        (Some(central), Some(lease)) => {
+            let lost = renew_lost.clone();
+            let window = lease_window.clone().expect("token lease window");
+            Some(tokio::spawn(async move {
+                loop {
+                    let remaining = window
+                        .deadline
+                        .lock()
+                        .await
+                        .saturating_duration_since(std::time::Instant::now());
+                    if remaining <= IMPORT_LEASE_SAFETY_MARGIN {
+                        lost.store(true, Ordering::Release);
+                        window.signal.notify_waiters();
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    match central
+                        .renew(&lease, std::time::Duration::from_secs(120))
+                        .await
+                    {
+                        Ok(true) => {
+                            *window.deadline.lock().await =
+                                std::time::Instant::now() + IMPORT_LEASE_TTL;
+                        }
+                        Ok(false) => {
                             lost.store(true, Ordering::Release);
                             window.signal.notify_waiters();
                             break;
                         }
-                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                        match central
-                            .renew(&lease, std::time::Duration::from_secs(120))
-                            .await
-                        {
-                            Ok(true) => {
-                                *window.deadline.lock().await = std::time::Instant::now() + IMPORT_LEASE_TTL;
-                            }
-                            Ok(false) => {
-                                lost.store(true, Ordering::Release);
-                                window.signal.notify_waiters();
-                                break;
-                            }
-                            Err(error) => {
-                                eprintln!("central lease renewal: {error:#}");
-                            }
+                        Err(error) => {
+                            eprintln!("central lease renewal: {error:#}");
                         }
                     }
-                }))
-            }
-            _ => None,
-        };
-        let mut retain_lease = lease.is_some();
-        // initialize can rotate credentials too. Capture the committed baseline
-        // and renew the lease before launching, then settle even a failed launch.
-        let before = owner.vault.clone();
-        let mut restore_after_settlement = false;
-        let native_work = async {
-            if lease.is_some()
-                && let Some(import_guard) = import_guard
-                && let Err(error) = worker.ensure_refresh_owner(&mut owner, import_guard).await
-            {
-                restore_after_settlement = owner.available && !owner.routing_refused;
-                return Err(error);
-            }
-            let observed_from = std::time::Instant::now();
-            let token_result = NativeRead { owner: &mut owner, device: Some(&requesting_device), lease_lost: Some(&renew_lost), retried: false }.tokens(request).await;
-            if renew_lost.load(Ordering::Acquire) {
-                terminate_lost_import(&mut owner).await;
-                return Err(worker.error(StatusCode::SERVICE_UNAVAILABLE, "refresh_fenced"));
-            }
-            // A failed native read may mean lost routing or a fenced owner.
-            // Withdraw the evidence so no replica serves this account
-            // lease-free until the lease path observes it again.
-            // A clear that keeps failing leaves at most the 60 s evidence
-            // bound; it is counted so the failure alert fires.
-            if (token_result.is_err() || !owner.routing_observed)
-                && lease.is_some()
-                && let Some(central) = worker.central.as_ref()
-            {
-                let mut cleared = Err(anyhow::anyhow!("not attempted"));
-                for attempt in 0..3 {
-                    if attempt > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                    cleared = central.clear_token_evidence(&account_id).await;
-                    if cleared.is_ok() {
-                        break;
-                    }
                 }
-                if let Err(error) = cleared {
-                    eprintln!(
-                        "{}",
-                        json!({"operation":"token_evidence","stage":"clear","reason":"clear_failed","error":format!("{error:#}")})
-                    );
-                    worker.record_failure(
-                        "token_evidence_clear_failed",
-                        "token_evidence",
-                        StatusCode::SERVICE_UNAVAILABLE,
-                    );
+            }))
+        }
+        _ => None,
+    };
+    let mut retain_lease = lease.is_some();
+    // initialize can rotate credentials too. Capture the committed baseline
+    // and renew the lease before launching, then settle even a failed launch.
+    let before = owner.vault.clone();
+    let mut restore_after_settlement = false;
+    let native_work = async {
+        if lease.is_some()
+            && let Some(import_guard) = import_guard
+            && let Err(error) = worker.ensure_refresh_owner(&mut owner, import_guard).await
+        {
+            restore_after_settlement = owner.available && !owner.routing_refused;
+            return Err(error);
+        }
+        let observed_from = std::time::Instant::now();
+        let token_result = NativeRead {
+            owner: &mut owner,
+            device: Some(&requesting_device),
+            lease_lost: Some(&renew_lost),
+            retried: false,
+        }
+        .tokens(request)
+        .await;
+        if renew_lost.load(Ordering::Acquire) {
+            terminate_lost_import(&mut owner).await;
+            return Err(worker.error(StatusCode::SERVICE_UNAVAILABLE, "refresh_fenced"));
+        }
+        // A failed native read may mean lost routing or a fenced owner.
+        // Withdraw the evidence so no replica serves this account
+        // lease-free until the lease path observes it again.
+        // A clear that keeps failing leaves at most the 60 s evidence
+        // bound; it is counted so the failure alert fires.
+        if (token_result.is_err() || !owner.routing_observed)
+            && lease.is_some()
+            && let Some(central) = worker.central.as_ref()
+        {
+            let mut cleared = Err(anyhow::anyhow!("not attempted"));
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                cleared = central.clear_token_evidence(&account_id).await;
+                if cleared.is_ok() {
+                    break;
                 }
             }
-            if matches!(&token_result, Err(TokenFailure::Retryable(_))) {
-                owner.fence(true);
-                if owner.retry_started.is_none() {
-                    owner.retry_started = Some(owner.retry_clock_now());
+            if let Err(error) = cleared {
+                eprintln!(
+                    "{}",
+                    json!({"operation":"token_evidence","stage":"clear","reason":"clear_failed","error":format!("{error:#}")})
+                );
+                worker.record_failure(
+                    "token_evidence_clear_failed",
+                    "token_evidence",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                );
+            }
+        }
+        if matches!(&token_result, Err(TokenFailure::Retryable(_))) {
+            owner.fence(true);
+            if owner.retry_started.is_none() {
+                owner.retry_started = Some(owner.retry_clock_now());
+            }
+        }
+        let settle_required = owner
+            .rpc
+            .as_mut()
+            .is_some_and(|rpc| rpc.completion_pending() || rpc.process_exited());
+        if settle_required && owner.rpc.is_some() {
+            // File-mode recovery must relaunch only after background settlement
+            // confirms exit and persists the final journal. This is a temporary
+            // serialization barrier, not a rejected refresh grant.
+            if owner.available && !owner.routing_refused {
+                if lease.is_some() {
+                    restore_after_settlement = true;
+                } else {
+                    owner.retryable_unavailable = true;
+                    owner.retry_started = None;
                 }
             }
-            let settle_required = owner.rpc.as_mut().is_some_and(|rpc| rpc.completion_pending() || rpc.process_exited());
-            if settle_required && owner.rpc.is_some() {
-                // File-mode recovery must relaunch only after background settlement
-                // confirms exit and persists the final journal. This is a temporary
-                // serialization barrier, not a rejected refresh grant.
-                if owner.available && !owner.routing_refused {
-                    if lease.is_some() {
-                        restore_after_settlement = true;
-                    } else {
-                        owner.retryable_unavailable = true;
-                        owner.retry_started = None;
-                    }
+            let failed_rpc = owner.rpc.as_ref().is_some_and(Rpc::retryable_or_timed_out);
+            let process_exited = owner.rpc.as_mut().is_some_and(Rpc::process_exited);
+            // An outstanding request may still have rotated credentials even
+            // after a protocol/transport failure. Only an EOF from a child
+            // that is confirmed dead can skip the normal settlement path.
+            let dead_child =
+                failed_rpc && process_exited && !owner.rpc.as_ref().is_some_and(Rpc::timed_out);
+            if dead_child {
+                if let Some(rpc) = owner.rpc.take() {
+                    rpc.terminate().await;
                 }
-                let failed_rpc = owner.rpc.as_ref().is_some_and(Rpc::retryable_or_timed_out);
-                let process_exited = owner.rpc.as_mut().is_some_and(Rpc::process_exited);
-                // An outstanding request may still have rotated credentials even
-                // after a protocol/transport failure. Only an EOF from a child
-                // that is confirmed dead can skip the normal settlement path.
-                let dead_child =
-                    failed_rpc && process_exited && !owner.rpc.as_ref().is_some_and(Rpc::timed_out);
-                if dead_child {
-                    if let Some(rpc) = owner.rpc.take() {
-                        rpc.terminate().await;
-                    }
-                    owner.refresh_enabled = false;
-                    // The failed call may have rotated auth before the protocol
-                    // failure. Read the journal after the bounded child wait so
-                    // the shared store publishes that completed rotation.
-                    if failed_rpc {
-                        owner.snapshot().map_err(|error| {
-                            eprintln!("central owner failed snapshot: {error:#}");
+                owner.refresh_enabled = false;
+                // The failed call may have rotated auth before the protocol
+                // failure. Read the journal after the bounded child wait so
+                // the shared store publishes that completed rotation.
+                if failed_rpc {
+                    owner.snapshot().map_err(|error| {
+                        eprintln!("central owner failed snapshot: {error:#}");
+                        worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
+                    })?;
+                }
+            } else {
+                // Keep the RPC attached and the lease retained until the
+                // request completion is known. This applies to timeouts and
+                // protocol failures alike.
+                retain_lease = true;
+                match settle_foreground(&mut owner, &before).await {
+                    Ok(_) => {}
+                    Err(error) if failed_rpc => {
+                        let exited = owner.rpc.as_mut().is_some_and(|rpc| rpc.process_exited());
+                        let exited = if exited {
+                            true
+                        } else if let Some(rpc) = owner.rpc.as_mut().filter(|rpc| !rpc.timed_out())
+                        {
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(100),
+                                rpc.wait_after_eof(),
+                            )
+                            .await
+                            .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if !exited {
+                            eprintln!("central owner settlement: {error:#}");
+                            return Err(
+                                worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
+                            );
+                        }
+                        // The protocol read reached EOF and the child has
+                        // now exited. Completion is known impossible, so
+                        // discard this dead RPC and publish its journal.
+                        if let Some(rpc) = owner.rpc.take() {
+                            rpc.terminate().await;
+                        }
+                        owner.refresh_enabled = false;
+                        owner.snapshot().map_err(|snapshot_error| {
+                            eprintln!(
+                                "central owner dead-child snapshot: {snapshot_error:#} (settle: {error:#})"
+                            );
                             worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
                         })?;
                     }
-                } else {
-                    // Keep the RPC attached and the lease retained until the
-                    // request completion is known. This applies to timeouts and
-                    // protocol failures alike.
-                    retain_lease = true;
-                    match settle_foreground(&mut owner, &before).await {
-                        Ok(_) => {}
-                        Err(error) if failed_rpc => {
-                            let exited = owner
-                                .rpc
-                                .as_mut()
-                                .is_some_and(|rpc| rpc.process_exited());
-                            let exited = if exited {
-                                true
-                            } else if let Some(rpc) = owner.rpc.as_mut().filter(|rpc| !rpc.timed_out()) {
-                                tokio::time::timeout(std::time::Duration::from_millis(100), rpc.wait_after_eof()).await.unwrap_or(false)
-                            } else {
-                                false
-                            };
-                            if !exited {
-                                eprintln!("central owner settlement: {error:#}");
-                                return Err(worker.error(
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    "owner_unavailable",
-                                ));
-                            }
-                            // The protocol read reached EOF and the child has
-                            // now exited. Completion is known impossible, so
-                            // discard this dead RPC and publish its journal.
-                            if let Some(rpc) = owner.rpc.take() {
-                                rpc.terminate().await;
-                            }
-                            owner.refresh_enabled = false;
-                            owner.snapshot().map_err(|snapshot_error| {
-                                eprintln!(
-                                    "central owner dead-child snapshot: {snapshot_error:#} (settle: {error:#})"
-                                );
-                                worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
-                            })?;
+                    Err(error) => {
+                        eprintln!("central owner settlement: {error:#}");
+                        return Err(
+                            worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
+                        );
+                    }
+                }
+            }
+        }
+        if lease.is_some() && owner.rpc.is_some() {
+            // No refresh-capable child may outlive its lease, even after a
+            // successful cached-token read. Save any exit-time rotation.
+            let settlement = if token_result.is_ok() && owner.routing_observed {
+                settled_owner_record(&mut owner, &before).await
+            } else {
+                settle_foreground(&mut owner, &before).await
+            };
+            if let Err(error) = settlement {
+                restore_after_settlement = owner.available && !owner.routing_refused;
+                eprintln!("central owner shutdown: {error:#}");
+                return Err(worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"));
+            }
+        }
+        let settled_file_owner = settle_required && lease.is_none() && owner.rpc.is_none();
+        if settled_file_owner && owner.available && !owner.routing_refused {
+            // Preserve a successful plain response, but reopen native reads
+            // through admission after the old child is confirmed stopped.
+            owner.available = false;
+            owner.retryable_unavailable = true;
+            owner.retry_started = token_result.is_err().then(|| owner.retry_clock_now());
+        }
+        let auth_changed = owner.vault.auth != before.auth;
+        if auth_changed {
+            owner.vault.revision = before.revision.saturating_add(1).max(1);
+        }
+        let record = CredentialRecord {
+            account_id: account_id.clone(),
+            user_id: Some(owner.vault.user.clone()),
+            alias: owner.vault.alias.clone(),
+            workspace: Some(
+                vault::account(&owner.vault.auth).map_err(|_| {
+                    worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
+                })?,
+            ),
+            login: vault::token(&owner.vault.auth)
+                .ok()
+                .and_then(api::token_subject),
+            vault: serde_json::to_value(&owner.vault)
+                .map_err(|_| worker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed"))?,
+            revision: owner.vault.revision.max(1),
+        };
+        let observation = observation(&owner, &token_result, observed_from);
+        let written = if let Some(central) = worker.central.as_ref() {
+            if let Some(lease) = lease.as_ref() {
+                let mut result = None;
+                for attempt in 0..3 {
+                    match central
+                        .fenced_write_with_evidence(lease, &record, observation.as_ref())
+                        .await
+                    {
+                        Ok(written) => {
+                            result = Some(written);
+                            break;
+                        }
+                        Err(error) if attempt < 2 => {
+                            eprintln!("central fenced write retry: {error:#}");
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         }
                         Err(error) => {
-                            eprintln!("central owner settlement: {error:#}");
-                            return Err(worker.error(
-                                StatusCode::SERVICE_UNAVAILABLE,
-                                "owner_unavailable",
-                            ));
+                            retain_lease = true;
+                            // Preserve the token outcome until the deferred
+                            // settlement is classified below. This DB error
+                            // is not a permanent routing refusal.
+                            restore_after_settlement = owner.available && !owner.routing_refused;
+                            eprintln!("central fenced write deferred: {error:#}");
+                            return Err(
+                                worker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed")
+                            );
                         }
                     }
                 }
-            }
-            if lease.is_some() && owner.rpc.is_some() {
-                // No refresh-capable child may outlive its lease, even after a
-                // successful cached-token read. Save any exit-time rotation.
-                let settlement = if token_result.is_ok() && owner.routing_observed {
-                    settled_owner_record(&mut owner, &before).await
-                } else {
-                    settle_foreground(&mut owner, &before).await
-                };
-                if let Err(error) = settlement {
-                    restore_after_settlement = owner.available && !owner.routing_refused;
-                    eprintln!("central owner shutdown: {error:#}");
-                    return Err(worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"));
-                }
-            }
-            let settled_file_owner = settle_required && lease.is_none() && owner.rpc.is_none();
-            if settled_file_owner && owner.available && !owner.routing_refused {
-                // Preserve a successful plain response, but reopen native reads
-                // through admission after the old child is confirmed stopped.
-                owner.available = false;
-                owner.retryable_unavailable = true;
-                owner.retry_started = token_result.is_err().then(|| owner.retry_clock_now());
-            }
-            let auth_changed = owner.vault.auth != before.auth;
-            if auth_changed {
-                owner.vault.revision = before.revision.saturating_add(1).max(1);
-            }
-            let record = CredentialRecord {
-                account_id: account_id.clone(),
-                user_id: Some(owner.vault.user.clone()),
-                alias: owner.vault.alias.clone(),
-                workspace: Some(vault::account(&owner.vault.auth).map_err(|_| {
-                    worker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
-                })?),
-                login: vault::token(&owner.vault.auth)
-                    .ok()
-                    .and_then(api::token_subject),
-                vault: serde_json::to_value(&owner.vault).map_err(|_| {
-                    worker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed")
-                })?,
-                revision: owner.vault.revision.max(1),
-            };
-            let observation = observation(&owner, &token_result, observed_from);
-            let written = if let Some(central) = worker.central.as_ref() {
-                if let Some(lease) = lease.as_ref() {
-                    let mut result = None;
-                    for attempt in 0..3 {
-                        match central
-                            .fenced_write_with_evidence(lease, &record, observation.as_ref())
-                            .await
-                        {
-                            Ok(written) => {
-                                result = Some(written);
-                                break;
-                            }
-                            Err(error) if attempt < 2 => {
-                                eprintln!("central fenced write retry: {error:#}");
-                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            }
-                            Err(error) => {
-                                retain_lease = true;
-                                // Preserve the token outcome until the deferred
-                                // settlement is classified below. This DB error
-                                // is not a permanent routing refusal.
-                                restore_after_settlement = owner.available && !owner.routing_refused;
-                                eprintln!("central fenced write deferred: {error:#}");
-                                return Err(worker
-                                    .error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed"));
-                            }
-                        }
-                    }
-                    result.expect("fenced write result")
-                } else {
-                    if let Err(error) = central.save_account(&record).await {
-                        // The local vault remains authoritative in dual mode for
-                        // cached-token delivery. Readiness exposes the DB outage;
-                        // token delivery stays available while the mirror recovers.
-                        eprintln!("central store cached-token mirror: {error:#}");
-                    }
-                    true
-                }
+                result.expect("fenced write result")
             } else {
+                if let Err(error) = central.save_account(&record).await {
+                    eprintln!("central store cached-token mirror: {error:#}");
+                }
                 true
-            };
-            if !written || renew_lost.load(Ordering::Acquire) {
-                if let Some(central) = worker.central.as_ref()
-                    && stop_if_removed(central, &mut owner).await.map_err(|_| {
-                        worker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed")
-                    })?
-                {
-                    retain_lease = false;
-                    return Err(worker.error(StatusCode::NOT_FOUND, "account_removed"));
-                }
-                retain_lease = true;
-                owner.available = false;
-                owner.routing_refused = true;
-                owner.refresh_enabled = false;
-                return Err(worker.error(StatusCode::SERVICE_UNAVAILABLE, "refresh_fenced"));
             }
-            if worker.central.is_some() {
-                owner.shared_revision = Some(record.revision);
-            }
-            if auth_changed {
-                vault::save(&owner.state, &owner.key, &owner.vault).map_err(|_| {
-                    worker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed")
-                })?;
-            }
-            retain_lease = false;
-            let token = match token_result {
-                Ok(token) => {
-                    owner.retry_failures = 0;
-                    owner.retry_started = None;
-                    if !settled_file_owner {
-                        owner.retryable_unavailable = false;
-                    }
-                    token
-                }
-                Err(error) => {
-                    return Err(worker.owner_failure(error));
-                }
-            };
-            Ok::<_, HttpError>((token, owner.vault.alias.trim().to_owned(), account_id.clone()))
+        } else {
+            true
         };
-        let mut result = lease_guarded_verification(native_work, renew_lost.clone(), lease_signal).await;
-        if renew_lost.load(Ordering::Acquire) {
-            terminate_lost_import(&mut owner).await;
-            restore_after_settlement = false;
-        }
-        if result.is_err() && let Some(central) = worker.central.as_ref() {
-            match stop_if_removed(central, &mut owner).await {
-                Ok(true) => {
-                    retain_lease = false;
-                    result = Err(worker.error(StatusCode::NOT_FOUND, "account_removed"));
-                }
-                Ok(false) => {}
-                Err(error) => eprintln!("central token lifecycle: {error:#}"),
+        if !written || renew_lost.load(Ordering::Acquire) {
+            if let Some(central) = worker.central.as_ref()
+                && stop_if_removed(central, &mut owner).await.map_err(|_| {
+                    worker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed")
+                })?
+            {
+                retain_lease = false;
+                return Err(worker.error(StatusCode::NOT_FOUND, "account_removed"));
             }
-        }
-        if retain_lease {
-            let recovery = if restore_after_settlement {
-                SettlementRecovery::Available
-            } else if owner.retryable_unavailable && !owner.routing_refused {
-                SettlementRecovery::Retryable
-            } else {
-                SettlementRecovery::Fenced
-            };
-            let recovery_generation = owner.recovery_generation;
+            retain_lease = true;
             owner.available = false;
             owner.routing_refused = true;
             owner.refresh_enabled = false;
-            tokio::spawn(settle_background_recovery(
-                owner_ref.clone(),
-                worker.settlements.clone(),
-                worker.central.clone(),
-                lease,
-                lease_window,
-                before,
-                recovery,
-                recovery_generation,
-                permit,
-                Arc::new(AtomicBool::new(false)),
-                renew_task,
-                worker.stopping.clone(),
-            ));
-        } else {
-            if let Some(task) = renew_task {
-                task.abort();
-            }
-            if let (Some(central), Some(lease)) = (worker.central.as_ref(), lease.as_ref())
-                && let Err(error) = central.release_lease(lease).await
-            {
-                eprintln!("central lease release: {error:#}");
-            }
+            return Err(worker.error(StatusCode::SERVICE_UNAVAILABLE, "refresh_fenced"));
         }
-        result
-        })
-        .await
-        .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?;
-        let error = match attempt {
-            Ok(value) => {
-                if let Some((started, _)) = wait {
-                    fast_path::Wait::Acquired.record(started.elapsed());
+        if worker.central.is_some() {
+            owner.shared_revision = Some(record.revision);
+        }
+        if auth_changed {
+            vault::save(&owner.state, &owner.key, &owner.vault)
+                .map_err(|_| worker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed"))?;
+        }
+        retain_lease = false;
+        let token = match token_result {
+            Ok(token) => {
+                owner.retry_failures = 0;
+                owner.retry_started = None;
+                if !settled_file_owner {
+                    owner.retryable_unavailable = false;
                 }
-                break value;
+                token
             }
-            Err(error) => error,
+            Err(error) => {
+                return Err(worker.owner_failure(error));
+            }
         };
-        let loser = busy.lock().ok().and_then(|mut slot| slot.take());
-        let (Some((account_id, revision)), Some(central)) = (loser, broker.central.as_ref()) else {
-            if let Some((started, _)) = wait {
-                fast_path::Wait::Refused.record(started.elapsed());
-            }
-            return Err(error);
-        };
-        let (started, deadline) = *wait.get_or_insert_with(|| {
-            let now = tokio::time::Instant::now();
-            (now, now + fast_path::LEASE_WAIT)
-        });
-        match fast_path::wait_for_holder(
-            central,
-            &account_id,
-            &broker.holder_id,
-            revision,
-            deadline,
-        )
-        .await
-        {
-            fast_path::Seen::Removed => {
-                fast_path::Wait::Refused.record(started.elapsed());
-                return Err(broker.error(StatusCode::NOT_FOUND, "account_removed"));
-            }
-            fast_path::Seen::Committed => try_fast = true,
-            fast_path::Seen::Released => try_fast = false,
-            fast_path::Seen::Timeout => {
-                fast_path::Wait::Timeout.record(started.elapsed());
-                return Err(broker.error(StatusCode::SERVICE_UNAVAILABLE, "refresh_in_progress"));
-            }
-        }
+        Ok::<_, HttpError>((
+            token,
+            owner.vault.alias.trim().to_owned(),
+            account_id.clone(),
+        ))
     };
-    refresh_legacy_usage(&broker, &mut token, borrowed.is_some()).await;
+    let mut result =
+        lease_guarded_verification(native_work, renew_lost.clone(), lease_signal).await;
+    if renew_lost.load(Ordering::Acquire) {
+        terminate_lost_import(&mut owner).await;
+        restore_after_settlement = false;
+    }
+    if result.is_err()
+        && let Some(central) = worker.central.as_ref()
+    {
+        match stop_if_removed(central, &mut owner).await {
+            Ok(true) => {
+                retain_lease = false;
+                result = Err(worker.error(StatusCode::NOT_FOUND, "account_removed"));
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("central token lifecycle: {error:#}"),
+        }
+    }
+    if retain_lease {
+        let recovery = if restore_after_settlement {
+            SettlementRecovery::Available
+        } else if owner.retryable_unavailable && !owner.routing_refused {
+            SettlementRecovery::Retryable
+        } else {
+            SettlementRecovery::Fenced
+        };
+        let recovery_generation = owner.recovery_generation;
+        owner.available = false;
+        owner.routing_refused = true;
+        owner.refresh_enabled = false;
+        tokio::spawn(settle_background_recovery(BackgroundRecovery {
+            owner_ref: owner_ref.clone(),
+            settlements: worker.settlements.clone(),
+            central: worker.central.clone(),
+            lease,
+            lease_window,
+            before,
+            recovery,
+            recovery_generation,
+            permit,
+            renew_done: Arc::new(AtomicBool::new(false)),
+            renew_task,
+            stopping: worker.stopping.clone(),
+        }));
+    } else {
+        if let Some(task) = renew_task {
+            task.abort();
+        }
+        if let (Some(central), Some(lease)) = (worker.central.as_ref(), lease.as_ref())
+            && let Err(error) = central.release_lease(lease).await
+        {
+            eprintln!("central lease release: {error:#}");
+        }
+    }
+    result
+}
+
+struct TokenDelivery<'a> {
+    headers: &'a HeaderMap,
+    device: vault::Device,
+    borrowed: Option<&'a crate::central::loans::http::Borrowed>,
+    token: TokenResponse,
+    alias: String,
+    account_id: String,
+    session_id: &'a str,
+}
+
+async fn finalize_token_delivery(
+    broker: &Broker,
+    delivery: TokenDelivery<'_>,
+) -> Result<Response, HttpError> {
+    let TokenDelivery {
+        headers,
+        device,
+        borrowed,
+        mut token,
+        alias,
+        account_id,
+        session_id,
+    } = delivery;
+    refresh_legacy_usage(broker, &mut token, borrowed.is_some()).await;
     // Revocation during a slow refresh must prevent delivery of a new access token.
-    broker.authorize(&headers).await?;
+    broker.authorize(headers).await?;
     // A loan that ended or paused during the refresh delivers no token either.
-    let alias = match borrowed.as_ref() {
+    let alias = match borrowed {
         Some(borrowed) => {
             broker
                 .confirm_borrowed_token(&borrowed.grant, &token)
                 .await?;
             // The checks above can wait; a machine revoked meanwhile gets
             // nothing. The atomic issue step is last before the response.
-            broker.authorize(&headers).await?;
+            broker.authorize(headers).await?;
             broker
                 .issue_borrowed_token(&borrowed.grant, &device)
                 .await?;
@@ -1680,6 +1629,180 @@ pub(super) async fn token(
     }
     token.user_id = Some(device.user);
     Ok(([("cache-control", "no-store")], Json(token)).into_response())
+}
+
+pub(super) async fn token(
+    State(broker): State<Broker>,
+    headers: HeaderMap,
+    body: Result<Json<TokenRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response, HttpError> {
+    let device = broker.authorize(&headers).await?;
+    let session_id = parse_session_id(&broker, &headers)?;
+    let Json(request) =
+        body.map_err(|_| broker.error(StatusCode::BAD_REQUEST, "invalid_request"))?;
+    let alias = request
+        .alias
+        .as_deref()
+        .ok_or_else(|| broker.error(StatusCode::BAD_REQUEST, "alias_required"))?;
+    // A borrowed reference resolves only through an active grant (ADR 0004).
+    let borrowed = if alias.contains('/') {
+        Some(
+            broker
+                .borrowed_owner(&device, alias, request.loan_id.as_deref())
+                .await?,
+        )
+    } else {
+        None
+    };
+    let owner = match borrowed.as_ref() {
+        Some(borrowed) => borrowed.owner.clone(),
+        None => broker.owner(&device, alias).await?,
+    };
+    let policy = fast_path::Policy::configured();
+    let vault_fast = policy == fast_path::Policy::Vault && broker.shared_store().is_some();
+    // Canary reads must see a local fence as a refusal, never a reason to
+    // initialize native during on-demand recovery.
+    if !vault_fast && broker.on_demand_recovery() {
+        maybe_recover_owner_on_demand(&broker, &owner, request.account_id.clone()).await?;
+    }
+    // The fast path and the lease wait run only behind the flag, in
+    // PostgreSQL mode. File mode keeps the direct path.
+    let fast_on = (fast_path::enabled() || vault_fast) && broker.shared_store().is_some();
+    // The account, user, and alias the committed row must carry.
+    let (fast_account, fast_user, fast_alias) = match borrowed.as_ref() {
+        Some(borrowed) => (
+            borrowed.grant.account_id.clone(),
+            borrowed.grant.lender.clone(),
+            borrowed.grant.alias.clone(),
+        ),
+        None => (
+            account_key(&device.user, alias.trim()),
+            device.user.clone(),
+            alias.trim().to_owned(),
+        ),
+    };
+    let template = request;
+    let mut try_fast = fast_on;
+    let mut busy_owner = false;
+    let mut wait: Option<(tokio::time::Instant, tokio::time::Instant)> = None;
+    let (token, alias, account_id) = loop {
+        if try_fast {
+            let result = fast_token(
+                &broker,
+                LocalOwner::Probe(&owner),
+                &fast_account,
+                &fast_user,
+                &fast_alias,
+                &template,
+                policy,
+            )
+            .await;
+            fast_path::record(result.as_ref().map(|_| ()).map_err(|miss| *miss));
+            match result {
+                Err(fast_path::Miss::Removed) => {
+                    if let Ok(mut held) = owner.try_lock() {
+                        // No lease is acquired and no new native work is admitted.
+                        // A busy leased operation observes the same tombstone via
+                        // its renewal/write fences before publishing a response.
+                        stop_removed_owner(&mut held).await.map_err(|_| {
+                            broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
+                        })?;
+                    }
+                    return Err(broker.error(StatusCode::NOT_FOUND, "account_removed"));
+                }
+                Ok((token, alias)) => {
+                    if let Some((started, _)) = wait {
+                        fast_path::Wait::Committed.record(started.elapsed());
+                    }
+                    break (token, alias, fast_account.clone());
+                }
+                Err(miss) if vault_fast && miss != fast_path::Miss::Expiring => {
+                    return Err(broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"));
+                }
+                Err(miss) => busy_owner = miss == fast_path::Miss::Busy,
+            }
+        }
+        let permit = broker
+            .settlements
+            .admit(&owner, broker.work.clone().acquire_owned())
+            .await
+            .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?
+            .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "server_stopping"))?;
+        // A request that found the owner busy re-checks under its lock.
+        let fast_locked = (busy_owner || vault_fast)
+            .then(|| (fast_account.clone(), fast_user.clone(), fast_alias.clone()));
+        busy_owner = false;
+        let busy = Arc::new(StdMutex::new(None::<(String, i64)>));
+        let attempt = tokio::spawn(execute_leased_token_attempt(LeasedTokenAttempt {
+            worker: broker.clone(),
+            owner_ref: owner.clone(),
+            permit,
+            lender_alias: borrowed
+                .as_ref()
+                .map(|borrowed| borrowed.grant.alias.clone()),
+            request: template.clone(),
+            requesting_device: device.id.clone(),
+            fast_locked,
+            policy,
+            vault_fast,
+            busy_slot: busy.clone(),
+        }))
+        .await
+        .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"))?;
+        let error = match attempt {
+            Ok(value) => {
+                if let Some((started, _)) = wait {
+                    fast_path::Wait::Acquired.record(started.elapsed());
+                }
+                break value;
+            }
+            Err(error) => error,
+        };
+        let loser = busy.lock().ok().and_then(|mut slot| slot.take());
+        let (Some((account_id, revision)), Some(central)) = (loser, broker.central.as_ref()) else {
+            if let Some((started, _)) = wait {
+                fast_path::Wait::Refused.record(started.elapsed());
+            }
+            return Err(error);
+        };
+        let (started, deadline) = *wait.get_or_insert_with(|| {
+            let now = tokio::time::Instant::now();
+            (now, now + fast_path::LEASE_WAIT)
+        });
+        match fast_path::wait_for_holder(
+            central,
+            &account_id,
+            &broker.holder_id,
+            revision,
+            deadline,
+        )
+        .await
+        {
+            fast_path::Seen::Removed => {
+                fast_path::Wait::Refused.record(started.elapsed());
+                return Err(broker.error(StatusCode::NOT_FOUND, "account_removed"));
+            }
+            fast_path::Seen::Committed => try_fast = true,
+            fast_path::Seen::Released => try_fast = false,
+            fast_path::Seen::Timeout => {
+                fast_path::Wait::Timeout.record(started.elapsed());
+                return Err(broker.error(StatusCode::SERVICE_UNAVAILABLE, "refresh_in_progress"));
+            }
+        }
+    };
+    finalize_token_delivery(
+        &broker,
+        TokenDelivery {
+            headers: &headers,
+            device,
+            borrowed: borrowed.as_ref(),
+            token,
+            alias,
+            account_id,
+            session_id,
+        },
+    )
+    .await
 }
 
 /// Evidence for the credential this request is about to publish. Only a
@@ -2060,12 +2183,12 @@ impl Broker {
             // Keep a per-owner reservation while settlement runs independently.
             // Other accounts' token requests must not wait for this child or DB.
             tokio::spawn(async move {
-                settle_background_recovery(
-                    owner_ref.clone(),
+                settle_background_recovery(BackgroundRecovery {
+                    owner_ref: owner_ref.clone(),
                     settlements,
                     central,
-                    verification_lease,
-                    lease_window.clone(),
+                    lease: verification_lease,
+                    lease_window: lease_window.clone(),
                     before,
                     recovery,
                     recovery_generation,
@@ -2073,7 +2196,7 @@ impl Broker {
                     renew_done,
                     renew_task,
                     stopping,
-                )
+                })
                 .await;
                 owner_ref.lock().await.import_settling = false;
             });
@@ -2415,20 +2538,20 @@ async fn recover_owners(broker: &Broker, requested: Option<Arc<Mutex<Owner>>>) {
                     let owner_ref = owner_ref.clone();
                     let central = central.clone();
                     let lease = lease.clone();
-                    tokio::spawn(settle_background_recovery(
+                    tokio::spawn(settle_background_recovery(BackgroundRecovery {
                         owner_ref,
-                        broker.settlements.clone(),
+                        settlements: broker.settlements.clone(),
                         central,
                         lease,
-                        None,
+                        lease_window: None,
                         before,
                         recovery,
                         recovery_generation,
                         permit,
                         renew_done,
-                        renew_task.take(),
-                        broker.stopping.clone(),
-                    ));
+                        renew_task: renew_task.take(),
+                        stopping: broker.stopping.clone(),
+                    }));
                     continue;
                 }
                 let written = if let (Some(central), Some(lease)) =
@@ -2479,20 +2602,20 @@ async fn recover_owners(broker: &Broker, requested: Option<Arc<Mutex<Owner>>>) {
                         let owner_ref = owner_ref.clone();
                         let central = central.clone();
                         let lease = lease.clone();
-                        tokio::spawn(settle_background_recovery(
+                        tokio::spawn(settle_background_recovery(BackgroundRecovery {
                             owner_ref,
-                            broker.settlements.clone(),
+                            settlements: broker.settlements.clone(),
                             central,
                             lease,
-                            None,
+                            lease_window: None,
                             before,
-                            SettlementRecovery::Available,
+                            recovery: SettlementRecovery::Available,
                             recovery_generation,
                             permit,
                             renew_done,
-                            renew_task.take(),
-                            broker.stopping.clone(),
-                        ));
+                            renew_task: renew_task.take(),
+                            stopping: broker.stopping.clone(),
+                        }));
                         continue;
                     }
                     (Err(TokenFailure::Retryable(error)), true, true) => {
@@ -2518,20 +2641,20 @@ async fn recover_owners(broker: &Broker, requested: Option<Arc<Mutex<Owner>>>) {
                         let owner_ref = owner_ref.clone();
                         let central = central.clone();
                         let lease = lease.clone();
-                        tokio::spawn(settle_background_recovery(
+                        tokio::spawn(settle_background_recovery(BackgroundRecovery {
                             owner_ref,
-                            broker.settlements.clone(),
+                            settlements: broker.settlements.clone(),
                             central,
                             lease,
-                            None,
+                            lease_window: None,
                             before,
-                            SettlementRecovery::Fenced,
+                            recovery: SettlementRecovery::Fenced,
                             recovery_generation,
                             permit,
                             renew_done,
-                            renew_task.take(),
-                            broker.stopping.clone(),
-                        ));
+                            renew_task: renew_task.take(),
+                            stopping: broker.stopping.clone(),
+                        }));
                         continue;
                     }
                     (_, false, _) => unreachable!("local save failure enters settlement path"),
@@ -2562,20 +2685,20 @@ async fn recover_owners(broker: &Broker, requested: Option<Arc<Mutex<Owner>>>) {
                     fence_background_owner(&mut owner);
                     let recovery_generation = owner.recovery_generation;
                     drop(owner);
-                    tokio::spawn(settle_background_recovery(
-                        owner_ref.clone(),
-                        broker.settlements.clone(),
-                        central.clone(),
-                        lease.clone(),
-                        None,
+                    tokio::spawn(settle_background_recovery(BackgroundRecovery {
+                        owner_ref: owner_ref.clone(),
+                        settlements: broker.settlements.clone(),
+                        central: central.clone(),
+                        lease: lease.clone(),
+                        lease_window: None,
                         before,
                         recovery,
                         recovery_generation,
                         permit,
                         renew_done,
-                        renew_task.take(),
-                        broker.stopping.clone(),
-                    ));
+                        renew_task: renew_task.take(),
+                        stopping: broker.stopping.clone(),
+                    }));
                     continue;
                 }
             }

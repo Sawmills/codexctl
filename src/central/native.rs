@@ -1,7 +1,7 @@
 //! Native TUI credentials through Codex's command-backed provider authentication.
 use super::loans::AccountRef;
 use super::{
-    server::{TokenRequest, TokenResponse},
+    owner::{TokenRequest, TokenResponse},
     vault,
 };
 use crate::config::{codex_config_path as config_path, write_codex_config as write_config};
@@ -2108,7 +2108,7 @@ pub(crate) fn statusline_selection(
 
 #[cfg(test)]
 mod tests {
-    use super::super::server::TokenResponse;
+    use super::super::owner::TokenResponse;
     use super::{
         ACTIVE_HISTORY, ACTIVE_HISTORY_LIMIT, ACTIVE_HISTORY_ROTATED, ActivationRollback,
         ActiveHistoryEntry, BILLING_SWITCH_NOTICE, Connection, PointerCause, append_active_history,

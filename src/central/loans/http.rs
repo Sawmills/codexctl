@@ -7,7 +7,7 @@ use super::{AccountRef, AuditEvent, EndReason, Grant, GrantRequest};
 use crate::central::{
     catalog,
     managed::{self, Broker, HttpError, User, account_key},
-    server::{Owner, TokenResponse},
+    owner::{Owner, TokenResponse},
     storage::CentralStore,
     vault,
 };

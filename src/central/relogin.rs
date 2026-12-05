@@ -1,8 +1,8 @@
 //! Server-owned native login with durable operation records.
 use super::{
     managed::{self, Broker, HttpError},
+    owner::{Owner, TokenRequest},
     process,
-    server::{Owner, TokenRequest},
     vault::{self, Vault},
 };
 use crate::store;

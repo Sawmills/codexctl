@@ -1,5 +1,5 @@
 //! Usage observations are independent of refresh ownership and token delivery.
-use super::{managed::Account, server};
+use super::{managed::Account, owner};
 use crate::api;
 use anyhow::Result;
 use std::{
@@ -259,7 +259,7 @@ impl Reader {
                 let mut snapshot = crate::statusline::Usage::from_usage(usage);
                 snapshot.age_seconds = summary.usage_age_seconds.unwrap_or_default();
                 summary.statusline_usage = Some(snapshot);
-                summary.billing_class = server::usage_billing_class(usage);
+                summary.billing_class = owner::usage_billing_class(usage);
                 summary.usage_score = limits.map(|r| r.availability_score());
             }
         }
