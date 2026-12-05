@@ -358,7 +358,7 @@ mod tests {
         );
         let mut replica = store.clone();
         if let CentralStore::Postgres(db) = &mut replica {
-            db.admission = Arc::new(tokio::sync::Mutex::new(None));
+            db.reset_connections();
         }
         let other = CapacityRecovery::new(replica.clone(), "test".into());
         assert_eq!(
@@ -579,7 +579,7 @@ mod tests {
         super::super::test_support::bootstrap(&first).await.unwrap();
         let mut replica = first.clone();
         if let CentralStore::Postgres(db) = &mut replica {
-            db.admission = Arc::new(tokio::sync::Mutex::new(None));
+            db.reset_connections();
         }
         for _ in 0..40 {
             assert!(

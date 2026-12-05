@@ -2339,7 +2339,7 @@ async fn postgres_catalog_reconciles_peer_renewal_and_rotation_without_spawning_
 
     let mut fixture = Fixture::with_expiry(Duration::from_secs(2), Some(1)).await;
     let initial = CentralStore::from_mode(
-        StoreMode::Postgres,
+        super::super::storage::StoreMode::Postgres,
         &fixture.broker.state,
         &fixture.broker.key,
     )

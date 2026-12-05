@@ -176,13 +176,6 @@ async fn known_claims(
     Ok(known)
 }
 
-impl PostgresStore {
-    pub(super) async fn admission_client(
-        &self,
-    ) -> Result<tokio::sync::MappedMutexGuard<'_, tokio_postgres::Client>> {
-        self.transaction_client(&self.admission).await
-    }
-}
 #[must_use]
 pub(super) struct AdmissionTiming(std::time::Instant);
 static ADMISSION_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

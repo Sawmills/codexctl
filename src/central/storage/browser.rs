@@ -238,7 +238,7 @@ impl CentralStore {
         let hash = vault::digest(challenge.as_bytes());
         let encrypted = vault::encrypt_bytes(&db.key, payload)?;
         bounded_db(async {
-            let mut connection = db.transaction_client(&db.browser_logins).await?;
+            let mut connection = db.browser_login_client().await?;
             let tx = connection.transaction().await?;
             // Count after the cross-pod lock so each insertion sees its predecessor.
             tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended(current_schema(),73912758))", &[]).await?;
@@ -262,7 +262,7 @@ impl CentralStore {
         let db = self.browser_store()?;
         let hash = vault::digest(token.as_bytes());
         bounded_db(async {
-            let mut connection = db.transaction_client(&db.browser_sessions).await?;
+            let mut connection = db.browser_session_client().await?;
             let tx = connection.transaction().await?;
             // Serialize the count and insertion across replicas, not just this connection.
             tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended(current_schema(),73912757))", &[]).await?;
@@ -354,7 +354,7 @@ mod tests {
         let CentralStore::Postgres(replica_db) = &mut replica else {
             unreachable!()
         };
-        replica_db.client = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        replica_db.reset_connections();
         assert!(
             store
                 .record_browser_user("company-user", "person@example.invalid")
