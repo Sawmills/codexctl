@@ -46,14 +46,14 @@ pub fn run(
     let paths = config::default_paths()?;
     restore_before_codex_resume(&paths.codex_home(), args)?;
     #[cfg(feature = "central-prototype")]
-    let service_mode = codexctl::central::service_account::enabled()?;
+    let service_mode = crate::central::service_account::enabled()?;
     #[cfg(feature = "central-prototype")]
     if service_mode && (allow_billing || allow_resets) {
         bail!("service jobs cannot approve billing or banked resets");
     }
     if let Some(alias) = account {
         #[cfg(feature = "central-prototype")]
-        return codexctl::central::native::run_pinned_codex(
+        return crate::central::native::run_pinned_codex(
             alias,
             &invocation_args_for_cwd(args, &cwd),
             allow_billing,
@@ -66,18 +66,18 @@ pub fn run(
     }
     #[cfg(feature = "central-prototype")]
     let selected_central_launch = if service_mode
-        || (codexctl::central::native::central_active()?
-            && codexctl::central::remote::connection()?.is_some())
+        || (crate::central::native::central_active()?
+            && crate::central::remote::connection()?.is_some())
     {
-        codexctl::central::native::pinned_arguments(args)?;
-        codexctl::central::native::require_central_resume_compatible(
+        crate::central::native::pinned_arguments(args)?;
+        crate::central::native::require_central_resume_compatible(
             &paths.codex_home(),
             args,
             None,
             false,
         )?;
-        match codexctl::central::remote::select_codex_account_for_model(args)
-            .and_then(|alias| codexctl::central::native::prepare_included_codex(&alias))
+        match crate::central::remote::select_codex_account_for_model(args)
+            .and_then(|alias| crate::central::native::prepare_included_codex(&alias))
         {
             Ok(launch) => {
                 eprintln!(
@@ -87,12 +87,12 @@ pub fn run(
                 Some(launch)
             }
             Err(error) => {
-                if service_mode || codexctl::central::remote::effective_model(args)?.is_some() {
+                if service_mode || crate::central::remote::effective_model(args)?.is_some() {
                     return Err(error);
                 }
                 // The lender's lanes come first: never fall back onto a
                 // borrowed account at the borrower backoff.
-                codexctl::central::loans::guard_borrowed_fallback()?;
+                crate::central::loans::guard_borrowed_fallback()?;
                 eprintln!(
                     "codexctl: automatic account selection unavailable ({error:#}); using the current account"
                 );
@@ -116,14 +116,13 @@ pub fn run(
     let central_launch = Arc::new(Mutex::new(selected_central_launch));
     #[cfg(feature = "central-prototype")]
     if !central_mode
-        && let Some(code) =
-            codexctl::central::native::run_codex(&invocation_args_for_cwd(args, &cwd))?
+        && let Some(code) = crate::central::native::run_codex(&invocation_args_for_cwd(args, &cwd))?
     {
         return Ok(code);
     }
     #[cfg(feature = "central-prototype")]
     let _operation = (!central_mode)
-        .then(|| codexctl::central::native::local_operation(&paths))
+        .then(|| crate::central::native::local_operation(&paths))
         .transpose()?;
     let mut reporter = HerdrAgentReporter::from_env();
     let mut runner = PtyCodexRunner::new(
@@ -586,12 +585,12 @@ impl ProfileSwitcher for LocalProfileSwitcher {
 
 #[cfg(feature = "central-prototype")]
 struct CentralProfileSwitcher {
-    launch: Arc<Mutex<Option<codexctl::central::native::PinnedLaunch>>>,
+    launch: Arc<Mutex<Option<crate::central::native::PinnedLaunch>>>,
 }
 
 #[cfg(feature = "central-prototype")]
 impl CentralProfileSwitcher {
-    fn new(launch: Arc<Mutex<Option<codexctl::central::native::PinnedLaunch>>>) -> Self {
+    fn new(launch: Arc<Mutex<Option<crate::central::native::PinnedLaunch>>>) -> Self {
         Self { launch }
     }
 }
@@ -603,7 +602,7 @@ impl ProfileSwitcher for CentralProfileSwitcher {
         tried: &[String],
     ) -> Result<Option<use_profile::RecoveryCandidate>> {
         Ok(
-            codexctl::central::remote::find_rate_limit_recovery_candidate(tried)?.map(|alias| {
+            crate::central::remote::find_rate_limit_recovery_candidate(tried)?.map(|alias| {
                 use_profile::RecoveryCandidate {
                     alias,
                     bills_credits: false,
@@ -614,7 +613,7 @@ impl ProfileSwitcher for CentralProfileSwitcher {
     }
 
     fn switch_to(&mut self, alias: &str, _own_session: Option<&str>) -> Result<()> {
-        let mut launch = codexctl::central::native::prepare_included_codex(alias)?;
+        let mut launch = crate::central::native::prepare_included_codex(alias)?;
         let mut slot = self
             .launch
             .lock()

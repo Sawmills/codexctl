@@ -21,7 +21,7 @@ struct Transfer {
     confirmed: bool,
 }
 
-pub fn migrate(all: bool, exclusive_owner: bool) -> Result<()> {
+pub(crate) fn migrate(all: bool, exclusive_owner: bool) -> Result<()> {
     if !all || !exclusive_owner {
         bail!(
             "migration requires --all --exclusive-owner; first stop every Codex session and login owner using these accounts on all machines"

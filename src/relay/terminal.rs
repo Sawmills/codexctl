@@ -232,7 +232,7 @@ pub(super) fn accept(
     let Ok(receipt) = serde_json::from_slice::<Receipt>(body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let mut pending = relay.terminal.lock().expect("terminal receipt lock");
+    let mut pending = crate::lock_unpoisoned(&relay.terminal);
     if receipt.action == Action::Inspect {
         let Some(launch) = receipt.launch_id.as_deref().filter(|v| valid_id(v)) else {
             return StatusCode::BAD_REQUEST.into_response();

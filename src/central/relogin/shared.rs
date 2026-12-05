@@ -17,7 +17,7 @@ pub(in crate::central) struct Caller {
     pub authority: LoginAuthority,
     pub dashboard_actor: Option<String>,
 }
-async fn machine(broker: &Broker, headers: &HeaderMap) -> Result<Caller, HttpError> {
+async fn machine(broker: &AccountServer, headers: &HeaderMap) -> Result<Caller, HttpError> {
     let device = broker.authorize(headers).await?;
     Ok(Caller {
         user: device.user,
@@ -27,10 +27,10 @@ async fn machine(broker: &Broker, headers: &HeaderMap) -> Result<Caller, HttpErr
 }
 
 type Body = Result<Json<Request>, axum::extract::rejection::JsonRejection>;
-fn failure(broker: &Broker) -> HttpError {
+fn failure(broker: &AccountServer) -> HttpError {
     broker.error(StatusCode::SERVICE_UNAVAILABLE, "relogin_failed")
 }
-fn database(broker: &Broker) -> Result<&CentralStore, HttpError> {
+fn database(broker: &AccountServer) -> Result<&CentralStore, HttpError> {
     broker.central.as_ref().ok_or_else(|| failure(broker))
 }
 fn view(op: &LoginOperation) -> Response {
@@ -55,7 +55,7 @@ fn view(op: &LoginOperation) -> Response {
         .into_response()
 }
 fn owned(
-    broker: &Broker,
+    broker: &AccountServer,
     device: &Caller,
     request: &Request,
     op: &LoginOperation,
@@ -81,7 +81,7 @@ fn owned(
 /// the holder it ran under, a recovery read as the current login holder.
 /// A `grantless` claim counts only when the durable receipt proves no grant.
 async fn record_login_failure(
-    broker: &Broker,
+    broker: &AccountServer,
     op: &mut LoginOperation,
     reporter: &str,
     grantless: bool,
@@ -117,7 +117,7 @@ async fn record_login_failure(
     }
     Ok(())
 }
-async fn recover(broker: &Broker, op: &mut LoginOperation) -> Result<(), HttpError> {
+async fn recover(broker: &AccountServer, op: &mut LoginOperation) -> Result<(), HttpError> {
     if op.lease_expired && matches!(op.phase, LoginPhase::Starting | LoginPhase::Pending) {
         *op = database(broker)?
             .login_get(&op.user, &op.id)
@@ -188,7 +188,7 @@ async fn recover(broker: &Broker, op: &mut LoginOperation) -> Result<(), HttpErr
     Ok(())
 }
 async fn lookup(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &HeaderMap,
     body: Body,
     kind: LoginKind,
@@ -260,7 +260,7 @@ pub(in crate::central) enum BrowserAction {
     Cancel,
 }
 pub(in crate::central) async fn browser_renew_alias(
-    broker: &Broker,
+    broker: &AccountServer,
     caller: &Caller,
     alias: &str,
 ) -> Result<String, HttpError> {
@@ -285,7 +285,7 @@ pub(in crate::central) enum BrowserStart {
     Renew(Request),
 }
 pub(in crate::central) async fn browser_start(
-    broker: Broker,
+    broker: AccountServer,
     caller: Caller,
     start: BrowserStart,
 ) -> Result<BrowserView, HttpError> {
@@ -349,7 +349,7 @@ pub(in crate::central) async fn browser_start(
 }
 
 pub(in crate::central) async fn browser_receipt(
-    broker: &Broker,
+    broker: &AccountServer,
     caller: &Caller,
     request: &Request,
     action: BrowserAction,
@@ -381,7 +381,7 @@ pub(in crate::central) async fn browser_receipt(
 }
 
 pub(super) async fn status(
-    broker: Broker,
+    broker: AccountServer,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, HttpError> {
@@ -390,7 +390,7 @@ pub(super) async fn status(
     Ok(view(&op))
 }
 pub(super) async fn cancel(
-    broker: Broker,
+    broker: AccountServer,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, HttpError> {
@@ -402,14 +402,14 @@ pub(super) async fn cancel(
     Ok(view(&op))
 }
 pub(super) async fn start(
-    broker: Broker,
+    broker: AccountServer,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, HttpError> {
     start_kind(broker, headers, body, LoginKind::Renewal, None).await
 }
 pub(super) async fn add_status(
-    broker: Broker,
+    broker: AccountServer,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, HttpError> {
@@ -418,7 +418,7 @@ pub(super) async fn add_status(
     Ok(view(&op))
 }
 pub(super) async fn add_cancel(
-    broker: Broker,
+    broker: AccountServer,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, HttpError> {
@@ -430,7 +430,7 @@ pub(super) async fn add_cancel(
     Ok(view(&op))
 }
 pub(super) async fn start_kind(
-    broker: Broker,
+    broker: AccountServer,
     headers: HeaderMap,
     body: Body,
     kind: LoginKind,
@@ -444,7 +444,7 @@ pub(super) async fn start_kind(
 }
 
 async fn start_for(
-    broker: Broker,
+    broker: AccountServer,
     device: Caller,
     request: Request,
     kind: LoginKind,
@@ -633,11 +633,11 @@ async fn start_for(
     }
 }
 struct WorkerGuard {
-    broker: Broker,
+    broker: AccountServer,
     key: (String, String),
 }
 impl WorkerGuard {
-    fn claim(broker: &Broker, op: &LoginOperation) -> Result<Option<Self>, HttpError> {
+    fn claim(broker: &AccountServer, op: &LoginOperation) -> Result<Option<Self>, HttpError> {
         let key = (op.user.clone(), op.id.clone());
         let mut workers = broker
             .shared_login_workers
@@ -660,7 +660,7 @@ impl Drop for WorkerGuard {
     }
 }
 fn spawn_worker(
-    worker: Broker,
+    worker: AccountServer,
     worker_op: LoginOperation,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<(), HttpError> {
@@ -669,7 +669,7 @@ fn spawn_worker(
     }
     Ok(())
 }
-async fn report_worker_failure(broker: &Broker, op: &mut LoginOperation, grantless: bool) {
+async fn report_worker_failure(broker: &AccountServer, op: &mut LoginOperation, grantless: bool) {
     let reporter = op.holder.clone();
     if let Err(error) = record_login_failure(broker, op, &reporter, grantless).await {
         eprintln!(
@@ -679,7 +679,7 @@ async fn report_worker_failure(broker: &Broker, op: &mut LoginOperation, grantle
     }
 }
 fn spawn_claimed_worker(
-    worker: Broker,
+    worker: AccountServer,
     mut worker_op: LoginOperation,
     permit: tokio::sync::OwnedSemaphorePermit,
     guard: WorkerGuard,
@@ -755,7 +755,7 @@ fn spawn_claimed_worker(
         }
     });
 }
-async fn run(broker: &Broker, op: &mut LoginOperation) -> Result<()> {
+async fn run(broker: &AccountServer, op: &mut LoginOperation) -> Result<()> {
     let db = database(broker).map_err(|_| anyhow::anyhow!("shared store unavailable"))?;
     if op.phase == LoginPhase::Candidate {
         return continue_candidate(broker, op).await;
@@ -1004,7 +1004,7 @@ async fn run(broker: &Broker, op: &mut LoginOperation) -> Result<()> {
     std::fs::remove_dir_all(&home)?;
     continue_candidate(broker, op).await
 }
-async fn continue_candidate(broker: &Broker, op: &mut LoginOperation) -> Result<()> {
+async fn continue_candidate(broker: &AccountServer, op: &mut LoginOperation) -> Result<()> {
     let db = database(broker).map_err(|_| anyhow::anyhow!("shared store unavailable"))?;
     if op.kind == LoginKind::Add
         && op.account_id.is_none()

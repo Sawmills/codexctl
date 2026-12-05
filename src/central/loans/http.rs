@@ -1,13 +1,14 @@
 //! Loan routes and borrowed-account resolution on the account server.
 //!
-//! `Broker::owner` and `resolve_alias` stay lender-only. Only `/v1/token` and
+//! `AccountServer::owner` and `resolve_alias` stay lender-only. Only `/v1/token` and
 //! the catalog call `borrowed_owner`, so every other path keeps refusing a
 //! borrowed reference.
 use super::{AccountRef, AuditEvent, EndReason, Grant, GrantRequest};
+use crate::MutexExt;
 use crate::central::{
     catalog,
-    managed::{self, Broker, HttpError, User, account_key},
-    owner::{Owner, TokenResponse},
+    managed::{self, AccountServer, HttpError, User, account_key},
+    owner::{RefreshOwner, TokenResponse},
     storage::CentralStore,
     vault,
 };
@@ -22,7 +23,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-pub(in crate::central) fn routes() -> Router<Broker> {
+pub(in crate::central) fn routes() -> Router<AccountServer> {
     Router::new()
         .route("/v1/loans", get(list).post(lend))
         .route("/v1/loans/end", post(end))
@@ -36,7 +37,7 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-pub(in crate::central) fn owner_subject(owner: &Owner) -> Option<super::CredentialSubject> {
+pub(in crate::central) fn owner_subject(owner: &RefreshOwner) -> Option<super::CredentialSubject> {
     Some(super::credential_subject(
         &vault::account(&owner.vault.auth).ok()?,
         vault::token(&owner.vault.auth).ok()?,
@@ -46,21 +47,21 @@ pub(in crate::central) fn owner_subject(owner: &Owner) -> Option<super::Credenti
 /// The lender's owner for a grant, with the login the shared store holds now.
 struct GrantOwner {
     key: String,
-    owner: Arc<Mutex<Owner>>,
+    owner: Arc<Mutex<RefreshOwner>>,
     shared_subject: Option<super::CredentialSubject>,
 }
 
 /// The record of a borrowed account that `/v1/token` serves.
 pub(in crate::central) struct Borrowed {
     pub grant: Grant,
-    pub owner: Arc<Mutex<Owner>>,
+    pub owner: Arc<Mutex<RefreshOwner>>,
 }
 
 /// A borrowed catalog entry; `paused` is a bounded reason or `None`.
 pub(in crate::central) struct BorrowedEntry {
     pub grant: Grant,
     pub key: String,
-    pub owner: Arc<Mutex<Owner>>,
+    pub owner: Arc<Mutex<RefreshOwner>>,
     pub paused: Option<&'static str>,
 }
 
@@ -73,7 +74,7 @@ static COMPLETE_USAGE: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 const COMPLETE_USAGE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-impl Broker {
+impl AccountServer {
     /// A complete (all-window) usage snapshot for a borrowed entry. Results
     /// and failures are kept for 60 seconds. A per-account lock lets
     /// concurrent polls of one account share a single upstream request,
@@ -87,8 +88,7 @@ impl Broker {
         let id = format!("{}\0{key}", self.state.display());
         let entry = COMPLETE_USAGE
             .get_or_init(Default::default)
-            .lock()
-            .expect("complete usage map")
+            .lock_unpoisoned()
             .entry(id)
             .or_default()
             .clone();
@@ -500,7 +500,7 @@ fn grant_status(reason: &str) -> StatusCode {
 }
 
 async fn lend(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     body: Result<Json<LendRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
@@ -619,7 +619,10 @@ async fn lend(
     Ok((StatusCode::CREATED, Json(grant)).into_response())
 }
 
-async fn list(State(broker): State<Broker>, headers: HeaderMap) -> Result<Response, HttpError> {
+async fn list(
+    State(broker): State<AccountServer>,
+    headers: HeaderMap,
+) -> Result<Response, HttpError> {
     let device = broker.authorize(&headers).await?;
     broker.expire_and_retire().await?;
     let mut grants = broker
@@ -638,7 +641,7 @@ struct EndRequest {
 }
 
 async fn end(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     body: Result<Json<EndRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
@@ -718,7 +721,7 @@ fn audit_page(mut events: Vec<AuditEvent>, limit: usize) -> Option<AuditPage> {
 }
 
 async fn audit(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     query: Result<Query<AuditQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Response, HttpError> {

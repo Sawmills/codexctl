@@ -1,5 +1,6 @@
 //! Reset inventory and durable redemption. Credentials remain with the refresh owner.
-use super::{managed::Broker, owner::TokenRequest};
+use super::{managed::AccountServer, owner::TokenRequest};
+use crate::MutexExt;
 use crate::api;
 use anyhow::{Context, Result};
 use axum::{
@@ -100,8 +101,7 @@ impl Reader {
     ) -> ResetObservation {
         let entry = self
             .expiry_entries
-            .lock()
-            .expect("reset expiry cache lock")
+            .lock_unpoisoned()
             .entry(key.into())
             .or_default()
             .clone();
@@ -167,7 +167,7 @@ impl Reader {
 }
 
 pub(super) async fn list(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
 ) -> Result<Response, super::managed::HttpError> {
     if broker.shared_store().is_some() {
@@ -270,7 +270,7 @@ pub(super) async fn list(
         .into_response())
 }
 
-pub(super) fn routes() -> axum::Router<Broker> {
+pub(super) fn routes() -> axum::Router<AccountServer> {
     axum::Router::new()
         .route("/v1/resets", axum::routing::get(list))
         .route("/v1/resets/redeem", axum::routing::post(redeem))
@@ -284,7 +284,7 @@ pub(super) struct Redemption {
 }
 
 async fn redeem(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     body: Result<Json<Redemption>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, super::managed::HttpError> {
@@ -366,7 +366,7 @@ async fn redeem(
     Ok(([("cache-control", "no-store")], Json(response)).into_response())
 }
 
-// Owner errors can carry a dependency's diagnostics. Keep stored credentials out
+// RefreshOwner errors can carry a dependency's diagnostics. Keep stored credentials out
 // of those logs and bound the payload while retaining the useful cause chain.
 pub(super) fn redact_auth_strings(value: &serde_json::Value, detail: &mut String) {
     match value {
@@ -476,7 +476,7 @@ impl Journal {
 impl Reader {
     async fn redeem(
         &self,
-        owner: &mut super::owner::Owner,
+        owner: &mut super::owner::RefreshOwner,
         request: &Redemption,
     ) -> Result<api::ConsumeResetResponse> {
         let path = owner.state.join("reset-redemptions.json");

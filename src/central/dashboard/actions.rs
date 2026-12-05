@@ -1,5 +1,5 @@
 //! Browser mutation checks. Form tokens bind the session without storing another secret.
-use super::{Broker, HttpError, enrollment, vault};
+use super::{AccountServer, HttpError, enrollment, vault};
 use axum::{
     Form,
     extract::State,
@@ -18,7 +18,7 @@ pub(super) struct RevokeForm {
     id: String,
 }
 
-fn form_mac(broker: &Broker, session: &str) -> Result<Hmac<Sha256>, HttpError> {
+fn form_mac(broker: &AccountServer, session: &str) -> Result<Hmac<Sha256>, HttpError> {
     let key = vault::private_read(&broker.key).map_err(|_| {
         broker.error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -37,7 +37,7 @@ fn form_mac(broker: &Broker, session: &str) -> Result<Hmac<Sha256>, HttpError> {
 }
 
 fn check_form(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &HeaderMap,
     form_token: Option<&str>,
 ) -> Result<(), HttpError> {
@@ -75,7 +75,7 @@ fn check_form(
 }
 
 pub(super) async fn check_request(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &HeaderMap,
     form_token: Option<&str>,
 ) -> Result<super::managed::User, HttpError> {
@@ -85,14 +85,14 @@ pub(super) async fn check_request(
         .ok_or_else(|| broker.error(StatusCode::UNAUTHORIZED, "browser_sign_in_required"))
 }
 
-pub(super) fn form_token(broker: &Broker, headers: &HeaderMap) -> Result<String, HttpError> {
+pub(super) fn form_token(broker: &AccountServer, headers: &HeaderMap) -> Result<String, HttpError> {
     let session = enrollment::browser_session_token(broker, headers)
         .ok_or_else(|| broker.error(StatusCode::UNAUTHORIZED, "browser_sign_in_required"))?;
     Ok(URL_SAFE_NO_PAD.encode(form_mac(broker, session)?.finalize().into_bytes()))
 }
 
 pub(super) fn render(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &HeaderMap,
     snapshot: &super::Snapshot,
 ) -> Result<String, HttpError> {
@@ -113,7 +113,7 @@ pub(super) fn render(
 }
 
 pub(super) async fn revoke(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     Form(input): Form<RevokeForm>,
 ) -> Response {
@@ -155,7 +155,7 @@ pub(super) struct SignOutForm {
 }
 
 pub(super) async fn sign_out(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     input: Result<Form<SignOutForm>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, HttpError> {
@@ -173,7 +173,7 @@ pub(super) async fn sign_out(
 }
 
 async fn run_revoke(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &HeaderMap,
     input: &RevokeForm,
 ) -> Result<Response, HttpError> {
@@ -266,7 +266,7 @@ pub(in crate::central) fn recent_sign_in(signed_in_at: i64) -> bool {
 }
 
 async fn audit(
-    broker: &Broker,
+    broker: &AccountServer,
     email: &str,
     attempt: &str,
     target: &str,

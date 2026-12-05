@@ -9,7 +9,7 @@ use std::io::IsTerminal;
 
 pub fn run(alias: Option<&str>, label: Option<&str>, allow_adopt: bool) -> Result<()> {
     #[cfg(feature = "central-prototype")]
-    codexctl::central::native::refuse_while_enabled("codexctl save")?;
+    crate::central::native::refuse_while_enabled("codexctl save")?;
     // Consent has to name what it consents to. Without an alias, `save` derives
     // one from the token's email claim, so the flag would pre-approve replacing
     // whichever profile that resolves to — and one login can hold seats in
@@ -29,7 +29,7 @@ pub fn run(alias: Option<&str>, label: Option<&str>, allow_adopt: bool) -> Resul
 
     let paths = config::default_paths()?;
     #[cfg(feature = "central-prototype")]
-    let _operation = codexctl::central::native::local_operation(&paths)?;
+    let _operation = crate::central::native::local_operation(&paths)?;
     let auth_path = paths.codex_auth_json();
     if !auth_path.exists() {
         anyhow::bail!(

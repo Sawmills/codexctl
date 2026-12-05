@@ -25,9 +25,9 @@ pub fn run(
     restart_daemon: bool,
 ) -> Result<()> {
     #[cfg(feature = "central-prototype")]
-    codexctl::central::native::refuse_while_enabled("codexctl use")?;
+    crate::central::native::refuse_while_enabled("codexctl use")?;
     #[cfg(feature = "central-prototype")]
-    if codexctl::central::native::activate(alias, allow_billing, allow_resets, restart_daemon).map_err(|error| {
+    if crate::central::native::activate(alias, allow_billing, allow_resets, restart_daemon).map_err(|error| {
         if restart_daemon
             && config::default_paths()
                 .is_ok_and(|paths| crate::daemon::running_pid(&paths.codex_home()).is_some())
@@ -79,7 +79,7 @@ pub fn run_to_auth_json_excluding(
         None => find_most_available_excluding(excluded_alias, allow_resets)?,
     };
     #[cfg(feature = "central-prototype")]
-    let _operation = codexctl::central::native::local_selection()?;
+    let _operation = crate::central::native::local_selection()?;
     let email = profile::switch_to_auth_json(&selected, auth_json)?;
     if explicit.is_some() {
         println!("switched to {} ({})", selected, email);

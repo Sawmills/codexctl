@@ -1,7 +1,7 @@
 //! Terminal screen emulation and output pattern matching for spend-cap,
 //! rate-limit, capacity exhaustion, and HerdR agent state detection.
 
-use codexctl::codex_args::is_session_id;
+use crate::codex_args::is_session_id;
 use crossterm::terminal;
 
 use super::herdr::HerdrAgentState;
@@ -135,7 +135,7 @@ fn is_box_drawing(c: char) -> bool {
 /// Remove ANSI escape sequences (CSI, OSC, and lone two-byte escapes) so styled,
 /// cursor-positioned terminal output can be matched as plain text.
 pub(super) fn strip_ansi_escapes(input: &str) -> String {
-    codexctl::ansi::strip_escapes(input)
+    crate::ansi::strip_escapes(input)
 }
 
 pub(super) fn find_resume_hint_session_id(output: &str) -> Option<String> {

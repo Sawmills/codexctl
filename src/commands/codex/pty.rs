@@ -10,9 +10,9 @@ use std::time::Duration;
 #[cfg(feature = "central-prototype")]
 use std::time::Instant;
 
-use anyhow::{Context, Result};
 #[cfg(feature = "central-prototype")]
-use codexctl::codex_args::is_session_id;
+use crate::codex_args::is_session_id;
+use anyhow::{Context, Result};
 #[cfg(not(unix))]
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
@@ -33,14 +33,14 @@ use crate::config;
 pub(super) struct PtyCodexRunner {
     state_reporter: Option<HerdrAgentReporter>,
     #[cfg(feature = "central-prototype")]
-    central_launch: Arc<Mutex<Option<codexctl::central::native::PinnedLaunch>>>,
+    central_launch: Arc<Mutex<Option<crate::central::native::PinnedLaunch>>>,
 }
 
 impl PtyCodexRunner {
     pub(super) fn new(
         state_reporter: Option<HerdrAgentReporter>,
         #[cfg(feature = "central-prototype")] central_launch: Arc<
-            Mutex<Option<codexctl::central::native::PinnedLaunch>>,
+            Mutex<Option<crate::central::native::PinnedLaunch>>,
         >,
     ) -> Self {
         Self {
@@ -78,7 +78,7 @@ fn run_codex_in_pty(
     invocation: &CodexInvocation,
     state_reporter: Option<HerdrAgentReporter>,
     #[cfg(feature = "central-prototype")] mut central_launch: Option<
-        &mut codexctl::central::native::PinnedLaunch,
+        &mut crate::central::native::PinnedLaunch,
     >,
     #[cfg_attr(not(feature = "central-prototype"), allow(unused_variables))] tried: &[String],
 ) -> Result<CodexRunOutcome> {
@@ -91,8 +91,8 @@ fn run_codex_in_pty(
     #[cfg(feature = "central-prototype")]
     let allow_rate_recovery = central_launch.is_some();
     #[cfg(feature = "central-prototype")]
-    let allow_capacity_recovery = allow_rate_recovery
-        && codexctl::central::remote::effective_model(&invocation.args)?.is_some();
+    let allow_capacity_recovery =
+        allow_rate_recovery && crate::central::remote::effective_model(&invocation.args)?.is_some();
     #[cfg(not(feature = "central-prototype"))]
     let allow_capacity_recovery = false;
     #[cfg(not(feature = "central-prototype"))]
@@ -147,7 +147,7 @@ fn run_codex_in_pty(
     let terminal_observer = central_launch
         .as_deref_mut()
         .and_then(|launch| launch.take_terminal_observer())
-        .unwrap_or_else(codexctl::relay::TerminalObserver::from_env);
+        .unwrap_or_else(crate::relay::TerminalObserver::from_env);
 
     let reader_thread = spawn_output_thread(
         reader,
@@ -319,7 +319,7 @@ struct OutputMonitorConfig {
     #[cfg(feature = "central-prototype")]
     capacity_context: Option<(CodexInvocation, Vec<String>)>,
     #[cfg(feature = "central-prototype")]
-    terminal_observer: codexctl::relay::TerminalObserver,
+    terminal_observer: crate::relay::TerminalObserver,
     state_reporter: Option<HerdrAgentReporter>,
 }
 
@@ -468,7 +468,7 @@ fn spawn_output_thread(
                         let excluded = excluded.clone();
                         capacity_workers.retain(|worker| !worker.is_finished());
                         capacity_workers.push(std::thread::spawn(move || {
-                            match codexctl::central::remote::capacity_recovery_candidate(
+                            match crate::central::remote::capacity_recovery_candidate(
                                 &args, &id, &excluded,
                             ) {
                                 Ok(Some(alias)) => {
@@ -480,7 +480,7 @@ fn spawn_output_thread(
                                 }
                                 Ok(None) => {}
                                 Err(_) => {
-                                    codexctl::relay::TerminalObserver::record_capacity_policy_stop()
+                                    crate::relay::TerminalObserver::record_capacity_policy_stop()
                                 }
                             }
                         }));

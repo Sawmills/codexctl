@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub mod client;
+pub(crate) mod client;
 pub(super) mod http;
 
 /// Ended grants and audit events are kept this long.
@@ -467,7 +467,7 @@ pub fn fallback_refusal(active: &str) -> Option<String> {
 }
 
 /// Refuse the automatic launch fallback onto a borrowed account.
-pub fn guard_borrowed_fallback() -> Result<()> {
+pub(crate) fn guard_borrowed_fallback() -> Result<()> {
     // Only a known borrowed account is guarded; the fallback reports its own
     // errors for an unreadable provider.
     let Ok(Some(active)) = super::native::active_alias() else {

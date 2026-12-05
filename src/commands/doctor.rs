@@ -109,7 +109,7 @@ fn check_active_mode(paths: &config::Paths) -> CheckResult {
 
     #[cfg(feature = "central-prototype")]
     {
-        match codexctl::central::native::active_alias() {
+        match crate::central::native::active_alias() {
             Ok(Some(alias)) => {
                 return CheckResult {
                     id: "active_mode",
@@ -132,7 +132,7 @@ fn check_active_mode(paths: &config::Paths) -> CheckResult {
                 };
             }
         }
-        if let Ok(Some(app_auth)) = codexctl::central::native::app_auth_snapshot() {
+        if let Ok(Some(app_auth)) = crate::central::native::app_auth_snapshot() {
             let effective_provider = configured_provider.as_deref().unwrap_or("openai");
             if app_auth.file_is_ours && effective_provider == "openai" {
                 return CheckResult {
@@ -195,7 +195,7 @@ fn check_active_mode(paths: &config::Paths) -> CheckResult {
 
 #[cfg(feature = "central-prototype")]
 fn check_app_auth() -> Option<CheckResult> {
-    let snap = match codexctl::central::native::app_auth_snapshot() {
+    let snap = match crate::central::native::app_auth_snapshot() {
         Ok(Some(snap)) => snap,
         Ok(None) => return None,
         Err(error) => {
@@ -285,7 +285,7 @@ fn check_app_auth() -> Option<CheckResult> {
 
 #[cfg(feature = "central-prototype")]
 fn check_account_server() -> Option<CheckResult> {
-    let conn = match codexctl::central::remote::connection() {
+    let conn = match crate::central::remote::connection() {
         Ok(Some(conn)) => conn,
         Ok(None) => return None,
         Err(error) => {
@@ -298,7 +298,7 @@ fn check_account_server() -> Option<CheckResult> {
             });
         }
     };
-    match codexctl::central::remote::accounts() {
+    match crate::central::remote::accounts() {
         Ok(Some(accounts)) => {
             let total = accounts.len();
             let unavailable: Vec<&str> = accounts

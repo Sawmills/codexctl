@@ -1,5 +1,6 @@
 //! Recent token delivery per launch session, used as a bounded session signal.
 use super::vault::Device;
+use crate::MutexExt;
 use std::{collections::BTreeMap, sync::Mutex};
 
 #[derive(Clone)]
@@ -24,7 +25,7 @@ impl Activity {
         account: String,
     ) {
         let seen_at = chrono::Utc::now().timestamp();
-        let mut entries = self.entries.lock().expect("machine activity lock");
+        let mut entries = crate::lock_unpoisoned(&self.entries);
         entries.retain(|_, entry| entry.seen_at >= seen_at.saturating_sub(10 * 60));
         entries.insert(
             (device.user.clone(), session_id),
@@ -35,7 +36,7 @@ impl Activity {
             },
         );
         drop(entries);
-        self.devices.lock().expect("machine activity lock").insert(
+        crate::lock_unpoisoned(&self.devices).insert(
             (device.user.clone(), device.id.clone()),
             LastUse {
                 alias,
@@ -46,8 +47,7 @@ impl Activity {
     }
     pub(super) fn last_use(&self, device: &Device) -> Option<LastUse> {
         self.devices
-            .lock()
-            .expect("machine activity lock")
+            .lock_unpoisoned()
             .get(&(device.user.clone(), device.id.clone()))
             .cloned()
     }
@@ -56,8 +56,7 @@ impl Activity {
     pub(super) fn live_sessions(&self, account: &str, window: i64) -> usize {
         let cutoff = chrono::Utc::now().timestamp().saturating_sub(window);
         self.entries
-            .lock()
-            .expect("machine activity lock")
+            .lock_unpoisoned()
             .values()
             .filter(|entry| entry.account == account && entry.seen_at >= cutoff)
             .count()

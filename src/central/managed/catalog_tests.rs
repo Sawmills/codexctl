@@ -5,7 +5,7 @@ use std::{sync::atomic::AtomicUsize, time::Duration};
 
 struct Fixture {
     _root: tempfile::TempDir,
-    broker: Broker,
+    broker: AccountServer,
     headers: HeaderMap,
     requests: Arc<AtomicUsize>,
     fail: Arc<AtomicBool>,
@@ -105,7 +105,7 @@ impl Fixture {
         let http = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let broker = Broker {
+        let broker = AccountServer {
             state,
             key,
             binary: "unused".into(),
@@ -527,7 +527,10 @@ async fn rejected_shared_settlement_releases_lease_and_shutdown_permit() {
             let owner_ref = fixture.broker.owners.read().await["fixture"].1.clone();
             let (before, record) = {
                 let owner = owner_ref.lock().await;
-                (owner.vault.clone(), Broker::owner_record(&owner).unwrap())
+                (
+                    owner.vault.clone(),
+                    AccountServer::owner_record(&owner).unwrap(),
+                )
             };
             central.save_account(&record).await.unwrap();
             let lease = central
@@ -1124,7 +1127,7 @@ async fn disconnected_import_waiting_for_admission_does_not_leave_detached_work(
     drop(drained);
 }
 
-async fn list(broker: Broker, headers: HeaderMap) -> Value {
+async fn list(broker: AccountServer, headers: HeaderMap) -> Value {
     let response = accounts(State(broker), headers)
         .await
         .unwrap_or_else(IntoResponse::into_response);
@@ -1759,7 +1762,7 @@ impl Fixture {
         owner.vault.revision = 1;
         vault::save(&owner.state, &owner.key, &owner.vault).unwrap();
         central
-            .save_account(&Broker::owner_record(&owner).unwrap())
+            .save_account(&AccountServer::owner_record(&owner).unwrap())
             .await
             .unwrap();
         let root = self._root.path();
@@ -2362,7 +2365,7 @@ async fn postgres_catalog_reconciles_peer_renewal_and_rotation_without_spawning_
         owner.persist_shared_revision(1).unwrap();
         owner.available = false;
         owner.routing_refused = false;
-        Broker::owner_record(&owner).unwrap()
+        AccountServer::owner_record(&owner).unwrap()
     };
 
     // 1. Baseline: no peer revision advance -> listing keeps owner unavailable with 0 usage fetches.

@@ -9,6 +9,7 @@ pub fn strip_escapes(input: &str) -> String {
 
 /// Remove ANSI escape sequences and all ASCII/Unicode control characters so
 /// untrusted wire text cannot inject terminal controls or log line breaks.
+#[cfg(feature = "central-prototype")]
 pub fn strip_escapes_and_controls(input: &str) -> String {
     strip(input, true)
 }
@@ -80,6 +81,7 @@ mod tests {
         assert_eq!(strip_escapes(input), "error\noklink");
     }
 
+    #[cfg(feature = "central-prototype")]
     #[test]
     fn strip_escapes_and_controls_drops_control_bytes() {
         let input = "\x1b[31mhi\x1b[0m\r\n\t\x7fok";

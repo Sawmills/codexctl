@@ -147,7 +147,7 @@ pub(in crate::central) struct ClearedIdentity<'a> {
     _lock: std::marker::PhantomData<&'a ()>,
 }
 impl ClearedIdentity<'_> {
-    pub(in crate::central) fn validate(&self, refresh: &Owner) -> Result<()> {
+    pub(in crate::central) fn validate(&self, refresh: &RefreshOwner) -> Result<()> {
         if self.state != refresh.state
             || self.home != refresh.home
             || self.company_user != refresh.vault.user
@@ -172,7 +172,7 @@ impl IdentityInventory {
     /// prevents callers from retaining the proof beyond the migration critical section.
     pub(in crate::central) fn clear_for_launch<'a>(
         self,
-        refresh: &Owner,
+        refresh: &RefreshOwner,
         kind: AdmissionKind,
         _lock: &'a tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<ClearedIdentity<'a>> {
@@ -180,7 +180,7 @@ impl IdentityInventory {
     }
     pub(in crate::central) fn clear_for_shared_launch<'a>(
         self,
-        refresh: &Owner,
+        refresh: &RefreshOwner,
         kind: AdmissionKind,
         lock: &'a tokio::sync::MutexGuard<'_, ()>,
         identities: &std::collections::BTreeMap<
@@ -192,7 +192,7 @@ impl IdentityInventory {
     }
     fn clear_for_launch_inner<'a>(
         self,
-        refresh: &Owner,
+        refresh: &RefreshOwner,
         kind: AdmissionKind,
         _lock: &'a tokio::sync::MutexGuard<'_, ()>,
         identities: Option<

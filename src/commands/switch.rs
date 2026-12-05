@@ -16,10 +16,10 @@ const MAX_USAGE_FETCH_WORKERS: usize = 4;
 
 pub fn run() -> Result<()> {
     #[cfg(feature = "central-prototype")]
-    codexctl::central::native::refuse_while_enabled("codexctl switch")?;
+    crate::central::native::refuse_while_enabled("codexctl switch")?;
 
     #[cfg(feature = "central-prototype")]
-    if codexctl::central::remote::connection()?.is_some() {
+    if crate::central::remote::connection()?.is_some() {
         if !std::io::stdin().is_terminal() {
             bail!("codexctl switch requires an interactive terminal; use `codexctl use <alias>`");
         }
@@ -28,7 +28,7 @@ pub fn run() -> Result<()> {
 
     let paths = config::default_paths()?;
     #[cfg(feature = "central-prototype")]
-    let _operation = codexctl::central::native::local_operation(&paths)?;
+    let _operation = crate::central::native::local_operation(&paths)?;
     if !std::io::stdin().is_terminal() {
         bail!("codexctl switch requires an interactive terminal; use `codexctl use <alias>`");
     }
@@ -134,7 +134,7 @@ fn run_connected_switch() -> Result<()> {
         let _ = write!(std::io::stderr(), "Fetching server accounts...");
         let _ = std::io::stderr().flush();
     }
-    let fetched = codexctl::central::remote::accounts();
+    let fetched = crate::central::remote::accounts();
     if show_progress {
         let _ = write!(std::io::stderr(), "\r\x1b[2K");
         let _ = std::io::stderr().flush();
@@ -150,7 +150,7 @@ fn run_connected_switch() -> Result<()> {
         return Ok(());
     }
 
-    let active_server = codexctl::central::native::active_alias()?;
+    let active_server = crate::central::native::active_alias()?;
     let active_local = if active_server.is_none() {
         profile::get_active_from(&paths)?
     } else {
@@ -234,7 +234,7 @@ fn sanitize_picker_text(text: &str, max_chars: usize) -> String {
 }
 
 #[cfg(feature = "central-prototype")]
-fn server_picker_row(account: &codexctl::central::managed::Account, is_active: bool) -> String {
+fn server_picker_row(account: &crate::central::managed::Account, is_active: bool) -> String {
     let alias = sanitize_picker_text(&account.alias, 80);
     let label = account
         .label
@@ -255,7 +255,7 @@ fn server_picker_row(account: &codexctl::central::managed::Account, is_active: b
         if parts.is_empty() {
             String::new()
         } else {
-            let reset = codexctl::status_format::format_window_reset(account.resets_at);
+            let reset = crate::status_format::format_window_reset(account.resets_at);
             if reset == "-" {
                 format!(" — {}", parts.join(", "))
             } else {

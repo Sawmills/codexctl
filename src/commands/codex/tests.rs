@@ -1,4 +1,4 @@
-use codexctl::state_cap;
+use crate::state_cap;
 
 use super::herdr::*;
 use super::pty::*;

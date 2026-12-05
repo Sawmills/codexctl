@@ -1,8 +1,9 @@
 //! Company OIDC sign-in around an application device-enrollment flow.
 use super::{
-    managed::{self, Broker, HttpError},
+    managed::{self, AccountServer, HttpError},
     transport, vault,
 };
+use crate::MutexExt;
 use aes_gcm::aead::{OsRng, rand_core::RngCore};
 use anyhow::{Result, bail};
 use axum::{
@@ -257,7 +258,7 @@ impl Sso {
         flows.approvals.retain(|_, d| d.created.elapsed() < TTL);
     }
 }
-fn sso(broker: &Broker) -> Result<&Sso, HttpError> {
+fn sso(broker: &AccountServer) -> Result<&Sso, HttpError> {
     if let Some(error) = broker.reject_unshared_workflow("enrollment_unavailable") {
         return Err(error);
     }
@@ -266,7 +267,7 @@ fn sso(broker: &Broker) -> Result<&Sso, HttpError> {
         .as_deref()
         .ok_or_else(|| broker.error(StatusCode::SERVICE_UNAVAILABLE, "sso_unavailable"))
 }
-fn dashboard_sso(broker: &Broker) -> Result<&Sso, HttpError> {
+fn dashboard_sso(broker: &AccountServer) -> Result<&Sso, HttpError> {
     if !broker.browser_sessions_available {
         return Err(broker.error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -278,10 +279,13 @@ fn dashboard_sso(broker: &Broker) -> Result<&Sso, HttpError> {
         .as_deref()
         .ok_or_else(|| broker.error(StatusCode::SERVICE_UNAVAILABLE, "sso_unavailable"))
 }
-fn shared_dashboard(broker: &Broker) -> Option<&super::storage::CentralStore> {
+fn shared_dashboard(broker: &AccountServer) -> Option<&super::storage::CentralStore> {
     broker.shared_store()
 }
-fn shared_pkce_verifier(broker: &Broker, state: &str) -> Result<PkceCodeVerifier, HttpError> {
+fn shared_pkce_verifier(
+    broker: &AccountServer,
+    state: &str,
+) -> Result<PkceCodeVerifier, HttpError> {
     let key = vault::private_read(&broker.key)
         .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "enrollment_unavailable"))?;
     let mut mac = Hmac::<Sha256>::new_from_slice(&key)
@@ -418,14 +422,14 @@ pub struct Grant {
     pub device_token: String,
 }
 async fn start(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     Json(input): Json<Start>,
 ) -> Result<Response, HttpError> {
     let sso = sso(&broker)?;
     if input.name.is_empty() || input.name.len() > 80 || input.name.chars().any(char::is_control) {
         return Err(broker.error(StatusCode::BAD_REQUEST, "invalid_device_name"));
     }
-    let mut flows = sso.flows.lock().expect("enrollment lock");
+    let mut flows = crate::lock_unpoisoned(&sso.flows);
     Sso::cleanup(&mut flows);
     if flows.devices.len() >= 1024 {
         return Err(broker.error(StatusCode::TOO_MANY_REQUESTS, "enrollment_capacity"));
@@ -456,11 +460,11 @@ async fn start(
         .into_response())
 }
 async fn poll(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     Json(input): Json<Poll>,
 ) -> Result<Response, HttpError> {
     let sso = sso(&broker)?;
-    let mut flows = sso.flows.lock().expect("enrollment lock");
+    let mut flows = crate::lock_unpoisoned(&sso.flows);
     Sso::cleanup(&mut flows);
     let hash = vault::digest(input.device_code.as_bytes());
     let device = flows
@@ -491,12 +495,12 @@ struct Verify {
     code: String,
 }
 async fn verify(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     Query(input): Query<Verify>,
 ) -> Result<Response, HttpError> {
     let sso = sso(&broker)?;
     let device_hash = {
-        let mut flows = sso.flows.lock().expect("enrollment lock");
+        let mut flows = crate::lock_unpoisoned(&sso.flows);
         Sso::cleanup(&mut flows);
         flows
             .devices
@@ -507,7 +511,10 @@ async fn verify(
     };
     begin_login(&broker, Destination::Enrollment(device_hash)).await
 }
-async fn begin_login(broker: &Broker, destination: Destination) -> Result<Response, HttpError> {
+async fn begin_login(
+    broker: &AccountServer,
+    destination: Destination,
+) -> Result<Response, HttpError> {
     let sso = if matches!(destination, Destination::Accounts { .. }) {
         dashboard_sso(broker)?
     } else {
@@ -574,7 +581,7 @@ async fn begin_login(broker: &Broker, destination: Destination) -> Result<Respon
             return Err(broker.error(StatusCode::TOO_MANY_REQUESTS, "enrollment_capacity"));
         }
     } else {
-        let mut flows = sso.flows.lock().expect("enrollment lock");
+        let mut flows = crate::lock_unpoisoned(&sso.flows);
         Sso::cleanup(&mut flows);
         if flows.logins.len() >= 1024 {
             return Err(broker.error(StatusCode::TOO_MANY_REQUESTS, "enrollment_capacity"));
@@ -604,7 +611,7 @@ struct Callback {
     code: Option<String>,
 }
 async fn callback(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     Query(input): Query<Callback>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
@@ -631,7 +638,7 @@ async fn callback(
             created: Instant::now(),
         }
     } else {
-        let mut flows = sso.flows.lock().expect("enrollment lock");
+        let mut flows = crate::lock_unpoisoned(&sso.flows);
         Sso::cleanup(&mut flows);
         flows
             .logins
@@ -784,7 +791,7 @@ async fn callback(
                     return Err(broker.error(StatusCode::TOO_MANY_REQUESTS, "session_capacity"));
                 }
             } else {
-                let mut flows = sso.flows.lock().expect("enrollment lock");
+                let mut flows = crate::lock_unpoisoned(&sso.flows);
                 Sso::cleanup(&mut flows);
                 if flows.sessions.len() >= 1024 {
                     return Err(broker.error(StatusCode::TOO_MANY_REQUESTS, "session_capacity"));
@@ -820,7 +827,7 @@ async fn callback(
             return Ok(response);
         }
     };
-    let mut flows = sso.flows.lock().expect("enrollment lock");
+    let mut flows = crate::lock_unpoisoned(&sso.flows);
     Sso::cleanup(&mut flows);
     let device = flows
         .devices
@@ -855,7 +862,7 @@ struct Approve {
     approval: String,
 }
 async fn approve(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     Form(input): Form<Approve>,
 ) -> Result<Response, HttpError> {
     if let Some(error) = broker.reject_unshared_workflow("enrollment_unavailable") {
@@ -866,7 +873,7 @@ async fn approve(
             .sso
             .clone()
             .ok_or_else(|| broker.error(StatusCode::SERVICE_UNAVAILABLE, "sso_unavailable"))?;
-        let mut flows = sso.flows.lock().expect("enrollment lock");
+        let mut flows = crate::lock_unpoisoned(&sso.flows);
         Sso::cleanup(&mut flows);
         let approval = flows
             .approvals
@@ -924,18 +931,18 @@ async fn approve(
     grant_device(&broker, &approval.device_hash, &token)?;
     Ok(page(include_str!("enrollment/connected.html").into()))
 }
-fn grant_device(broker: &Broker, device_hash: &str, token: &str) -> Result<(), HttpError> {
+fn grant_device(broker: &AccountServer, device_hash: &str, token: &str) -> Result<(), HttpError> {
     let sso = broker
         .sso
         .clone()
         .ok_or_else(|| broker.error(StatusCode::SERVICE_UNAVAILABLE, "sso_unavailable"))?;
-    let mut flows = sso.flows.lock().expect("enrollment lock");
+    let mut flows = crate::lock_unpoisoned(&sso.flows);
     if let Some(device) = flows.devices.get_mut(device_hash) {
         device.grant = Some(token.to_owned());
     }
     Ok(())
 }
-pub(super) fn routes(router: Router<Broker>) -> Router<Broker> {
+pub(super) fn routes(router: Router<AccountServer>) -> Router<AccountServer> {
     router
         .route("/v1/enrollment/start", post(start))
         .route("/v1/enrollment/poll", post(poll))
@@ -981,18 +988,18 @@ fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         })
 }
 pub(super) fn browser_session_token<'a>(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &'a HeaderMap,
 ) -> Option<&'a str> {
     let sso = broker.sso.as_deref()?;
     cookie(headers, sso.cookie_name("session"))
 }
-pub(super) fn browser_origin(broker: &Broker) -> Result<&str, HttpError> {
+pub(super) fn browser_origin(broker: &AccountServer) -> Result<&str, HttpError> {
     Ok(dashboard_sso(broker)?.public_url.as_str())
 }
 
 pub(super) async fn browser_user(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &HeaderMap,
 ) -> Result<Option<managed::User>, HttpError> {
     if !broker.browser_sessions_available {
@@ -1021,7 +1028,7 @@ pub(super) async fn browser_user(
         return Ok(user);
     }
     let user = {
-        let mut flows = sso.flows.lock().expect("enrollment lock");
+        let mut flows = crate::lock_unpoisoned(&sso.flows);
         Sso::cleanup(&mut flows);
         flows
             .sessions
@@ -1040,7 +1047,7 @@ pub(super) async fn browser_user(
 }
 
 pub(super) async fn accounts_sign_out(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
     let sso = dashboard_sso(&broker)?;
@@ -1059,8 +1066,7 @@ pub(super) async fn accounts_sign_out(
             })?;
         } else {
             sso.flows
-                .lock()
-                .expect("enrollment lock")
+                .lock_unpoisoned()
                 .sessions
                 .remove(&vault::digest(token.as_bytes()));
         }
@@ -1089,7 +1095,7 @@ pub(super) struct AccountsSignIn {
 }
 
 pub(super) async fn accounts_sign_in(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     Query(input): Query<AccountsSignIn>,
 ) -> Result<Response, HttpError> {
     let sso = dashboard_sso(&broker)?;

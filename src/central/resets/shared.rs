@@ -10,7 +10,10 @@ use serde_json::Value;
 
 const INVENTORY_CONCURRENCY: usize = 8;
 
-pub(super) async fn list(broker: &Broker, headers: &HeaderMap) -> Result<Response, HttpError> {
+pub(super) async fn list(
+    broker: &AccountServer,
+    headers: &HeaderMap,
+) -> Result<Response, HttpError> {
     let device = broker.authorize(headers).await?;
     let central = broker
         .central
@@ -159,7 +162,7 @@ pub(in crate::central) struct ResetView {
 }
 
 pub(in crate::central) async fn view(
-    broker: &Broker,
+    broker: &AccountServer,
     caller: &Caller,
     alias: &str,
 ) -> Result<ResetView, HttpError> {
@@ -205,7 +208,7 @@ pub(in crate::central) async fn view(
 }
 
 pub(in crate::central) async fn apply(
-    broker: &Broker,
+    broker: &AccountServer,
     caller: Caller,
     request: Redemption,
 ) -> Result<api::ConsumeResetResponse, HttpError> {
@@ -272,7 +275,7 @@ fn receipt(
 }
 
 async fn run(
-    broker: &Broker,
+    broker: &AccountServer,
     caller: &Caller,
     request: &Redemption,
     secrets: &mut Value,
@@ -329,7 +332,7 @@ async fn run(
 }
 
 async fn execute(
-    broker: &Broker,
+    broker: &AccountServer,
     central: &CentralStore,
     caller: &Caller,
     request: &Redemption,

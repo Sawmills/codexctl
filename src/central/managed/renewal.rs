@@ -5,7 +5,7 @@ use crate::central::storage::{
     login::{LoginAuthority, LoginKind, LoginOperation, LoginPhase},
 };
 
-impl Broker {
+impl AccountServer {
     async fn check_login_authority(&self, op: &LoginOperation) -> Result<()> {
         let central = self
             .central

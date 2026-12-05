@@ -1,7 +1,7 @@
 //! Loans through the real API routes with synthetic users and accounts.
 use crate::central::{
     catalog,
-    managed::{AccountIndex, Broker, account_key, prepare_owner, record_user, users},
+    managed::{AccountIndex, AccountServer, account_key, prepare_owner, record_user, users},
     vault::{self, Vault},
 };
 use axum::http::{HeaderMap, StatusCode};
@@ -33,7 +33,7 @@ struct Fixture {
     _root: tempfile::TempDir,
     state: PathBuf,
     key: PathBuf,
-    broker: Broker,
+    broker: AccountServer,
     base: String,
     weekly_reset: Arc<AtomicI64>,
     long_window_seconds: Arc<AtomicI64>,
@@ -109,7 +109,7 @@ impl Fixture {
         let mut tasks = vec![tokio::spawn(async move {
             axum::serve(listener, usage).await.unwrap();
         })];
-        let broker = Broker::testing(
+        let broker = AccountServer::testing(
             state.clone(),
             key.clone(),
             Vec::new(),
@@ -188,7 +188,7 @@ impl Fixture {
         &self,
         user: &str,
         alias: &str,
-    ) -> Arc<tokio::sync::Mutex<crate::central::owner::Owner>> {
+    ) -> Arc<tokio::sync::Mutex<crate::central::owner::RefreshOwner>> {
         self.broker.owners.read().await[&account_key(user, alias)]
             .1
             .clone()

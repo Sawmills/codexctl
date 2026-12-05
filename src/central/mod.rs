@@ -1,4 +1,4 @@
-//! Experimental single-account credential broker and local App Server client.
+//! Account server, refresh owners, native machine provider, and shared HA storage.
 mod activity;
 pub mod capacity;
 mod catalog;

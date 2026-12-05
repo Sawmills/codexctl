@@ -1,6 +1,7 @@
 use super::*;
+use crate::MutexExt;
 pub(in crate::central) async fn status(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     body: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
@@ -37,7 +38,7 @@ pub(in crate::central) async fn status(
     Ok(response(&record))
 }
 pub(in crate::central) async fn cancel(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     body: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
@@ -68,8 +69,7 @@ pub(in crate::central) async fn cancel(
     }
     if let Some(flag) = broker
         .relogins
-        .lock()
-        .expect("re-login lock")
+        .lock_unpoisoned()
         .get(&job_key(&state, &record.id))
     {
         flag.store(true, Ordering::Release);
@@ -78,7 +78,7 @@ pub(in crate::central) async fn cancel(
     Ok(response(&record))
 }
 pub(in crate::central) async fn start(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     body: Result<Json<Request>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
@@ -108,7 +108,7 @@ pub(in crate::central) async fn start(
     Ok(response)
 }
 async fn start_owned(
-    broker: Broker,
+    broker: AccountServer,
     headers: HeaderMap,
     request: Request,
 ) -> Result<Response, HttpError> {
@@ -154,8 +154,7 @@ async fn start_owned(
         )
         && !broker
             .relogins
-            .lock()
-            .expect("re-login lock")
+            .lock_unpoisoned()
             .contains_key(&job_key(&state, &record.id))
     {
         let mut original = owner.lock().await;
@@ -238,8 +237,7 @@ async fn start_owned(
     {
         if broker
             .relogins
-            .lock()
-            .expect("re-login lock")
+            .lock_unpoisoned()
             .contains_key(&job_key(&state, &record.id))
         {
             return Ok(response(&record));
@@ -289,8 +287,7 @@ async fn start_owned(
     let flag = Arc::new(AtomicBool::new(false));
     broker
         .relogins
-        .lock()
-        .expect("re-login lock")
+        .lock_unpoisoned()
         .insert(job_key(&state, &record.id), flag.clone());
     let worker = broker.clone();
     let initial_id = record.id.clone();
@@ -330,8 +327,7 @@ async fn start_owned(
         }
         worker
             .relogins
-            .lock()
-            .expect("re-login lock")
+            .lock_unpoisoned()
             .remove(&job_key(&state, &record.id));
     });
     drop(_import);

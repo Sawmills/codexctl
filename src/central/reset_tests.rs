@@ -7,7 +7,7 @@ mod shared;
 
 struct Fixture {
     _root: tempfile::TempDir,
-    broker: Broker,
+    broker: AccountServer,
     headers: HeaderMap,
 }
 impl Fixture {
@@ -39,7 +39,7 @@ impl Fixture {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/central_codex.py");
         store::atomic_write(&binary,format!("#!/bin/sh\nexport CENTRAL_TEST_MODE_FILE={}\nexport CENTRAL_TEST_REFRESH_COUNTER={}\nexec {} \"$@\"\n",quoted(&mode),quoted(&counter),quoted(&fixture)).as_bytes()).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let broker = Broker {
+        let broker = AccountServer {
             state,
             key,
             binary,

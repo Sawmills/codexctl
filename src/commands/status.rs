@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::Result;
 use comfy_table::{Cell, Color, Table, presets::UTF8_FULL_CONDENSED};
 
-use codexctl::status_format::format_duration;
+use crate::status_format::format_duration;
 
 use crate::api;
 use crate::commands::resets;
@@ -45,7 +45,7 @@ struct RateLimitedAccount {
     plan: String,
     credits: Option<api::Credits>,
     error_msg: String,
-    pace: Option<codexctl::status_pace::Pace>,
+    pace: Option<crate::status_pace::Pace>,
 }
 
 struct LimitStatus {
@@ -135,7 +135,7 @@ struct UsageBasedAccount {
     is_active: bool,
     is_error: bool,
     error_msg: String,
-    pace: Option<codexctl::status_pace::Pace>,
+    pace: Option<crate::status_pace::Pace>,
 }
 
 impl RateLimitedAccount {
@@ -178,7 +178,7 @@ impl RateLimitedAccount {
             .collect(),
             credits: usage.credits.clone(),
             error_msg: String::new(),
-            pace: codexctl::status_pace::Pace::from_usage(usage, chrono::Utc::now().timestamp()),
+            pace: crate::status_pace::Pace::from_usage(usage, chrono::Utc::now().timestamp()),
         }
     }
 
@@ -221,7 +221,7 @@ impl UsageBasedAccount {
             is_active,
             is_error: false,
             error_msg: String::new(),
-            pace: codexctl::status_pace::Pace::from_usage(usage, chrono::Utc::now().timestamp()),
+            pace: crate::status_pace::Pace::from_usage(usage, chrono::Utc::now().timestamp()),
         }
     }
 
@@ -276,7 +276,7 @@ fn run_watch(filter: Filter, interval_secs: u64) -> Result<()> {
 
 fn run_once(filter: Filter, json: bool) -> Result<()> {
     #[cfg(feature = "central-prototype")]
-    if codexctl::central::remote::show(
+    if crate::central::remote::show(
         true,
         match filter {
             Filter::All => None,
@@ -303,7 +303,7 @@ fn run_once(filter: Filter, json: bool) -> Result<()> {
         })
         .collect();
     if json {
-        return codexctl::status_json::print(&accounts);
+        return crate::status_json::print(&accounts);
     }
 
     if no_profiles {
@@ -410,7 +410,7 @@ pub fn run_focused(focused_alias: &str) -> Result<()> {
 struct StatusSnapshot {
     rate_limited: Vec<RateLimitedAccount>,
     usage_based: Vec<UsageBasedAccount>,
-    accounts: Vec<codexctl::status_json::AccountStatus>,
+    accounts: Vec<crate::status_json::AccountStatus>,
     fetched_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -673,14 +673,14 @@ fn usage_based_table(accounts: &[&UsageBasedAccount]) -> Table {
     table
 }
 
-fn fleet_pace_table(accounts: &[codexctl::status_json::AccountStatus]) -> Option<Table> {
-    let points = codexctl::status_pace::fleet_points(accounts.iter().map(|row| row.pace_points))?;
+fn fleet_pace_table(accounts: &[crate::status_json::AccountStatus]) -> Option<Table> {
+    let points = crate::status_pace::fleet_points(accounts.iter().map(|row| row.pace_points))?;
     let mut table = Table::new();
     table.load_preset(UTF8_FULL_CONDENSED);
     table.set_header(["Summary", "Pace"]);
     table.add_row([
         Cell::new("Fleet"),
-        codexctl::status_format::pace_cell(Some(points)),
+        crate::status_format::pace_cell(Some(points)),
     ]);
     Some(table)
 }
@@ -731,7 +731,7 @@ async fn fetch_and_split(
         .collect();
     for account in &mut accounts {
         if let Some(&expiry) = expiry_by_alias.get(account.alias.as_str()) {
-            account.resets_next_expiry = codexctl::status_json::timestamp(expiry);
+            account.resets_next_expiry = crate::status_json::timestamp(expiry);
         }
     }
 
@@ -769,7 +769,7 @@ async fn fetch_profile_usages(
                     ),
                     Err(_) => None,
                 };
-                codexctl::statusline::record_local(
+                crate::statusline::record_local(
                     paths,
                     &meta,
                     usage.as_ref().and_then(|r| r.as_ref().ok()),
@@ -792,13 +792,12 @@ async fn fetch_profile_usages(
 fn build_json_accounts(
     fetched: &[FetchedProfile],
     profiles: &[profile::Profile],
-) -> Vec<codexctl::status_json::AccountStatus> {
+) -> Vec<crate::status_json::AccountStatus> {
     fetched
         .iter()
         .zip(profiles)
         .map(|(entry, profile)| {
-            let mut row =
-                codexctl::status_json::AccountStatus::local(&profile.meta, entry.is_active);
+            let mut row = crate::status_json::AccountStatus::local(&profile.meta, entry.is_active);
             match (&entry.auth, &entry.usage) {
                 (Ok(_), Some(Ok(usage))) => {
                     row.set_usage(usage);
@@ -811,7 +810,7 @@ fn build_json_accounts(
                 _ => row.error = Some("bad auth.json".into()),
             }
             if row.error.is_some() {
-                row.state = codexctl::status_json::State::Unavailable;
+                row.state = crate::status_json::State::Unavailable;
             }
             row
         })
@@ -1141,7 +1140,7 @@ fn render_rate_limited_row(account: &RateLimitedAccount, columns: &RateLimitColu
         row.push(resets_cell(account));
     }
     if columns.pace {
-        row.push(codexctl::status_format::pace_cell(
+        row.push(crate::status_format::pace_cell(
             account.pace.map(|pace| pace.points),
         ));
     }
@@ -1160,7 +1159,7 @@ fn render_rate_limited_row(account: &RateLimitedAccount, columns: &RateLimitColu
 }
 
 fn credits_cell(credits: Option<&api::Credits>) -> Cell {
-    Cell::new(codexctl::status_json::format_credits(credits))
+    Cell::new(crate::status_json::format_credits(credits))
 }
 
 /// The "Resets" column: banked rate-limit resets, and how many of them can be
@@ -1211,7 +1210,7 @@ fn render_usage_based_row(s: &UsageBasedAccount, labeled: bool, pace: bool) -> V
     let balance_str = s
         .credit_balance
         .as_deref()
-        .map(codexctl::status_format::format_credit_balance)
+        .map(crate::status_format::format_credit_balance)
         .unwrap_or_else(|| "-".to_string());
 
     let seat_limit_str = s
@@ -1240,7 +1239,7 @@ fn render_usage_based_row(s: &UsageBasedAccount, labeled: bool, pace: bool) -> V
         token_cell(s.token_expiry, false, &s.error_msg),
     ]);
     if pace {
-        row.push(codexctl::status_format::pace_cell(
+        row.push(crate::status_format::pace_cell(
             s.pace.map(|pace| pace.points),
         ));
     }
@@ -1291,7 +1290,7 @@ fn display_alias(alias: &str, is_active: bool) -> String {
 }
 
 fn format_window_reset(window: Option<&api::RateLimitWindow>) -> String {
-    codexctl::status_format::format_window_reset(
+    crate::status_format::format_window_reset(
         window.and_then(api::RateLimitWindow::reset_timestamp),
     )
 }
@@ -1420,7 +1419,7 @@ mod tests {
             .iter()
             .map(|account| {
                 let mut row =
-                    codexctl::status_json::AccountStatus::local(&profile::Meta::default(), false);
+                    crate::status_json::AccountStatus::local(&profile::Meta::default(), false);
                 row.pace_points = account.pace.map(|pace| pace.points);
                 row
             })
@@ -1648,7 +1647,7 @@ mod tests {
             "53,306.16 credits available"
         );
         let mut json_row =
-            codexctl::status_json::AccountStatus::local(&profile::Meta::default(), false);
+            crate::status_json::AccountStatus::local(&profile::Meta::default(), false);
         json_row.set_usage(&usage);
         assert_eq!(
             serde_json::to_value(json_row).unwrap()["credits"]["balance"],
@@ -1700,7 +1699,7 @@ mod tests {
             assert!(!cell.chars().any(char::is_control));
             assert!(cell.chars().count() <= 100);
             let mut json_row =
-                codexctl::status_json::AccountStatus::local(&profile::Meta::default(), false);
+                crate::status_json::AccountStatus::local(&profile::Meta::default(), false);
             json_row.set_usage(&usage);
             assert_eq!(
                 serde_json::to_value(json_row).unwrap()["credits"]["balance"],
@@ -2264,13 +2263,12 @@ mod tests {
         let account = UsageBasedAccount::from_usage("metered".into(), None, false, None, &usage);
         let table = usage_based_table(&[&account]);
         assert!(table.to_string().contains("Pace") && table.to_string().contains("+28 ahead"));
-        let mut known =
-            codexctl::status_json::AccountStatus::local(&profile::Meta::default(), false);
+        let mut known = crate::status_json::AccountStatus::local(&profile::Meta::default(), false);
         known.set_usage(&usage);
         let mut subscription =
-            codexctl::status_json::AccountStatus::local(&profile::Meta::default(), false);
+            crate::status_json::AccountStatus::local(&profile::Meta::default(), false);
         subscription.pace_points = Some(12.0);
-        let missing = codexctl::status_json::AccountStatus::local(&profile::Meta::default(), false);
+        let missing = crate::status_json::AccountStatus::local(&profile::Meta::default(), false);
         let table = fleet_pace_table(&[subscription, known, missing]).unwrap();
         assert!(table.to_string().contains("Fleet") && table.to_string().contains("+20 ahead"));
         assert!(

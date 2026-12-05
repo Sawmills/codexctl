@@ -7,7 +7,8 @@
 //! streak spends its budget, the relay passes the failure through unchanged
 //! (and removes any upstream advice) so Codex stops and the board takes over.
 
-pub mod cli;
+use crate::MutexExt;
+pub(crate) mod cli;
 mod evidence;
 mod identity;
 mod policy;
@@ -17,7 +18,7 @@ mod sse;
 mod terminal;
 mod watchdog;
 
-pub use terminal::TerminalObserver;
+pub(crate) use terminal::TerminalObserver;
 
 pub(crate) use routing::{
     RouteProof, central_provider, configure as configure_central_route, preflight_configuration,
@@ -366,11 +367,7 @@ pub async fn serve(
                     Err(CentralSendFailure::Failed) => "send_failed",
                 };
                 {
-                    *dropped
-                        .lock()
-                        .expect("central drop metric lock")
-                        .entry(reason)
-                        .or_default() += 1;
+                    *dropped.lock_unpoisoned().entry(reason).or_default() += 1;
                 }
             }
         });
@@ -576,11 +573,7 @@ async fn forward(State(relay): State<Relay>, request: Request) -> Response {
     };
     let status = upstream.status();
     if labels.terminal_request && !status.is_server_error() {
-        relay
-            .terminal
-            .lock()
-            .expect("terminal receipt lock")
-            .clear(&labels);
+        relay.terminal.lock_unpoisoned().clear(&labels);
     }
     let headers_at = Instant::now();
     let mut headers = upstream.headers().clone();
@@ -706,10 +699,7 @@ impl Relay {
         // An already-counted terminal capacity response needs no second
         // confirmation, including HTTP retries without native turn metadata.
         if report.lane_stop == crate::outcomes::StopReason::Capacity {
-            self.terminal
-                .lock()
-                .expect("terminal receipt lock")
-                .counted(labels);
+            self.terminal.lock_unpoisoned().counted(labels);
         }
         self.evidence.observe(evidence::Metadata {
             status,
@@ -742,8 +732,7 @@ impl Relay {
         };
         *self
             .central_dropped
-            .lock()
-            .expect("central drop metric lock")
+            .lock_unpoisoned()
             .entry(reason)
             .or_default() += 1;
     }
@@ -797,15 +786,12 @@ impl Relay {
                 request_id.as_deref(),
             );
         }
-        self.terminal
-            .lock()
-            .expect("terminal receipt lock")
-            .observe(
-                &labels,
-                status.as_u16(),
-                error.as_ref().and_then(evidence_error_code),
-                request_id.as_deref(),
-            );
+        self.terminal.lock_unpoisoned().observe(
+            &labels,
+            status.as_u16(),
+            error.as_ref().and_then(evidence_error_code),
+            request_id.as_deref(),
+        );
         if let Some(report) = self.outcomes.request().terminal(
             status.as_u16(),
             error.as_ref().and_then(evidence_error_code),
@@ -864,8 +850,7 @@ impl Relay {
         };
         *self
             .stream_failures
-            .lock()
-            .expect("stream failure metric lock")
+            .lock_unpoisoned()
             .entry((kind, stage, labels.model.clone(), labels.account_class))
             .or_default() += 1;
         let line = json!({
@@ -907,7 +892,7 @@ impl Relay {
 
     fn log_stream_failure(&self, line: Value) {
         self.flush_suppression_summary();
-        let mut limiter = self.stream_log.lock().expect("stream log lock");
+        let mut limiter = crate::lock_unpoisoned(&self.stream_log);
         if limiter.emitted < STREAM_FAILURE_LOG_LIMIT {
             limiter.emitted += 1;
             (self.log)(&line.to_string());
@@ -918,7 +903,7 @@ impl Relay {
 
     fn flush_suppression_summary(&self) {
         let suppressed = {
-            let mut limiter = self.stream_log.lock().expect("stream log lock");
+            let mut limiter = crate::lock_unpoisoned(&self.stream_log);
             if limiter.window_start.elapsed() < STREAM_FAILURE_LOG_WINDOW {
                 return;
             }
@@ -990,10 +975,7 @@ impl Relay {
         match class {
             Http429::Terminal => {
                 // Codex stops on this; the next request is a resume.
-                self.streaks
-                    .lock()
-                    .expect("streak lock")
-                    .end(&labels.thread);
+                self.streaks.lock_unpoisoned().end(&labels.thread);
                 self.event(
                     Kind::Rate429,
                     &labels,
@@ -1050,7 +1032,7 @@ impl Relay {
             );
         }
         let advice = {
-            let mut streaks = self.streaks.lock().expect("streak lock");
+            let mut streaks = crate::lock_unpoisoned(&self.streaks);
             streaks.failure(&labels.thread, kind, Instant::now(), upstream_secs)
         };
         match advice {
@@ -1073,11 +1055,7 @@ impl Relay {
 
     fn success(&self, labels: &Labels) {
         self.account_capacity(labels, crate::central::capacity::Outcome::Completed, None);
-        let recovered = self
-            .streaks
-            .lock()
-            .expect("streak lock")
-            .success(&labels.thread);
+        let recovered = self.streaks.lock_unpoisoned().success(&labels.thread);
         if let Some(recovered) = recovered {
             self.event(
                 recovered.kind,
@@ -1099,8 +1077,7 @@ impl Relay {
     ) {
         *self
             .counts
-            .lock()
-            .expect("metric lock")
+            .lock_unpoisoned()
             .entry((
                 kind.label(),
                 labels.model.clone(),
@@ -1508,8 +1485,7 @@ impl FrameRewriter {
         if !overloaded {
             self.relay
                 .streaks
-                .lock()
-                .expect("streak lock")
+                .lock_unpoisoned()
                 .end(&self.labels.thread);
         }
         if overloaded {
@@ -1561,7 +1537,7 @@ impl FrameRewriter {
 }
 
 async fn metrics(State(relay): State<Relay>) -> Response {
-    let counts = relay.counts.lock().expect("metric lock");
+    let counts = crate::lock_unpoisoned(&relay.counts);
     let mut out = String::from("# TYPE codexctl_relay_capacity_events_total counter\n");
     for ((kind, model, account_class, outcome), count) in counts.iter() {
         out.push_str(&format!(
@@ -1570,35 +1546,21 @@ async fn metrics(State(relay): State<Relay>) -> Response {
     }
     out.push_str(&relay.evidence.metrics());
     out.push_str(&relay.outcomes.metrics("codexctl_relay"));
-    out.push_str(
-        &relay
-            .terminal
-            .lock()
-            .expect("terminal receipt lock")
-            .metrics(),
-    );
+    out.push_str(&relay.terminal.lock_unpoisoned().metrics());
     out.push_str(&format!(
         "# TYPE codexctl_relay_open_streams gauge\ncodexctl_relay_open_streams {}\n",
         relay.open_streams.load(Ordering::Relaxed),
     ));
     out.push_str("# TYPE codexctl_relay_stream_failures_total counter\n");
-    for ((kind, stage, model, account_class), count) in relay
-        .stream_failures
-        .lock()
-        .expect("stream failure metric lock")
-        .iter()
+    for ((kind, stage, model, account_class), count) in
+        relay.stream_failures.lock_unpoisoned().iter()
     {
         out.push_str(&format!(
             "codexctl_relay_stream_failures_total{{kind=\"{kind}\",stage=\"{stage}\",model=\"{model}\",account_class=\"{account_class}\"}} {count}\n"
         ));
     }
     out.push_str("# TYPE codexctl_relay_central_dropped_total counter\n");
-    for (reason, count) in relay
-        .central_dropped
-        .lock()
-        .expect("central drop metric lock")
-        .iter()
-    {
+    for (reason, count) in relay.central_dropped.lock_unpoisoned().iter() {
         out.push_str(&format!(
             "codexctl_relay_central_dropped_total{{reason=\"{reason}\"}} {count}\n"
         ));

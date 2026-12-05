@@ -41,7 +41,7 @@ pub(super) fn snapshot(host_account: Option<&str>) -> Snapshot {
         }
     };
     #[cfg(feature = "central-prototype")]
-    let launchers = match codexctl::central::native::launch_owners() {
+    let launchers = match crate::central::native::launch_owners() {
         Ok(launchers) => launchers,
         Err(error) => {
             warnings.push(format!("live launch inventory unavailable: {error:#}"));

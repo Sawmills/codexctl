@@ -6,6 +6,7 @@
 //! that cause appears, so it is read here, reduced to a bounded reason, and
 //! counted per account. Forwarded lines are capped, rate limited and redacted.
 
+use crate::MutexExt;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, OnceLock},
@@ -35,23 +36,23 @@ pub(super) struct ReasonSlot {
 
 impl ReasonSlot {
     pub(super) fn reason(&self) -> Option<&'static str> {
-        *self.reason.lock().expect("refresh reason lock")
+        *crate::lock_unpoisoned(&self.reason)
     }
 
     pub(super) fn take(&self) -> Option<&'static str> {
-        self.reason.lock().expect("refresh reason lock").take()
+        crate::lock_unpoisoned(&self.reason).take()
     }
 
     fn set(&self, reason: &'static str) {
-        *self.reason.lock().expect("refresh reason lock") = Some(reason);
+        *crate::lock_unpoisoned(&self.reason) = Some(reason);
     }
 
     pub(super) fn status(&self) -> Option<u16> {
-        *self.status.lock().expect("refresh status lock")
+        *crate::lock_unpoisoned(&self.status)
     }
 
     pub(super) fn clear_status(&self) {
-        self.status.lock().expect("refresh status lock").take();
+        crate::lock_unpoisoned(&self.status).take();
     }
 }
 
@@ -180,7 +181,7 @@ async fn forward_with(
         }
         let status = upstream_status(&line);
         if let Some(status) = status {
-            *slot.status.lock().expect("refresh status lock") = Some(status);
+            *crate::lock_unpoisoned(&slot.status) = Some(status);
         }
         if window_start.elapsed() >= WINDOW {
             if suppressed > 0 {
@@ -247,8 +248,7 @@ fn native_failures() -> &'static Mutex<BTreeMap<FailureKey, u64>> {
 pub(super) fn record_native(account: &str, user: &str, reason: &'static str) {
     let key = super::vault::digest(format!("{user}\0{}", account.to_ascii_lowercase()).as_bytes());
     *native_failures()
-        .lock()
-        .expect("native refresh failure lock")
+        .lock_unpoisoned()
         .entry((account.to_owned(), key[..12].to_owned(), reason))
         .or_default() += 1;
 }
@@ -260,8 +260,7 @@ pub(super) fn record_native(account: &str, user: &str, reason: &'static str) {
 pub(super) fn record(account: &str, user: &str, reason: &'static str) {
     let key = super::vault::digest(format!("{user}\0{}", account.to_ascii_lowercase()).as_bytes());
     *failures()
-        .lock()
-        .expect("refresh failure lock")
+        .lock_unpoisoned()
         .entry((account.to_owned(), key[..12].to_owned(), reason))
         .or_default() += 1;
 }
@@ -282,7 +281,7 @@ pub(super) fn metrics() -> String {
             native_failures(),
         ),
     ] {
-        for ((account, key, reason), count) in counts.lock().expect("refresh failure lock").iter() {
+        for ((account, key, reason), count) in crate::lock_unpoisoned(counts).iter() {
             output.push_str(&format!(
                 "{name}{{account=\"{}\",account_key=\"{key}\",reason=\"{reason}\"}} {count}\n",
                 escape(account)

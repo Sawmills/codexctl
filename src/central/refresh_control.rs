@@ -51,7 +51,7 @@ fn settlement_kills() -> &'static Mutex<BTreeMap<AccountFailureKey, u64>> {
 
 pub(super) fn settlement_killed(alias: &str, user: &str) {
     let key = super::managed::account_key(user, alias);
-    let mut kills = settlement_kills().lock().expect("settlement metric lock");
+    let mut kills = crate::lock_unpoisoned(settlement_kills());
     let count = kills
         .entry((alias.to_ascii_lowercase(), key[..12].to_owned()))
         .or_default();
@@ -62,7 +62,7 @@ pub(super) fn settlement_killed(alias: &str, user: &str) {
 /// owner lock during a scrape. Labels match the provider-rejection metric.
 pub(super) fn recovery_failed(alias: &str, user: &str) {
     let key = super::managed::account_key(user, alias);
-    let mut failures = account_failures().lock().expect("recovery metric lock");
+    let mut failures = crate::lock_unpoisoned(account_failures());
     let count = failures
         .entry((alias.to_ascii_lowercase(), key[..12].to_owned()))
         .or_default();
@@ -121,7 +121,7 @@ pub(super) fn metrics() -> String {
         ),
     ] {
         text.push_str(&format!("# TYPE {name} counter\n"));
-        for ((alias, key), count) in counts.lock().expect("recovery metric lock").iter() {
+        for ((alias, key), count) in crate::lock_unpoisoned(counts).iter() {
             let alias = alias
                 .replace('\\', "\\\\")
                 .replace('"', "\\\"")

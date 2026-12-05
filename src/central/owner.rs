@@ -110,7 +110,7 @@ impl From<anyhow::Error> for TokenFailure {
     }
 }
 
-pub(super) struct Owner {
+pub(super) struct RefreshOwner {
     pub(super) vault: Vault,
     pub(super) rpc: Option<Rpc>,
     pub(super) home: PathBuf,
@@ -137,7 +137,7 @@ pub(super) struct Owner {
     pub(super) retry_clock: Option<std::sync::Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
-impl Owner {
+impl RefreshOwner {
     // Shared refresh paths persist this baseline before native work. A later
     // unpublished snapshot must not hide a completed renewal after restart.
     pub(super) fn persist_shared_revision(&mut self, revision: i64) -> Result<()> {

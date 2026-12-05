@@ -97,11 +97,6 @@ fn process_alive(pid: i32) -> bool {
     }
 }
 
-/// Restart the daemon that serves `codex_home` through the Codex CLI.
-pub fn restart(codex_home: &Path) -> Result<()> {
-    restart_with(Command::new("codex"), codex_home)
-}
-
 fn restart_with(mut command: Command, codex_home: &Path) -> Result<()> {
     let codex = command.get_program().to_string_lossy().into_owned();
     let output = command

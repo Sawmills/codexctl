@@ -1,7 +1,8 @@
 use super::{
-    owner::{Owner, TokenFailure, TokenRequest},
+    owner::{RefreshOwner, TokenFailure, TokenRequest},
     vault,
 };
+use crate::MutexExt;
 use crate::store;
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -21,8 +22,8 @@ use std::{
 use tokio::sync::Mutex;
 
 #[derive(Clone)]
-struct Broker {
-    owner: Arc<Mutex<Owner>>,
+struct AccountServer {
+    owner: Arc<Mutex<RefreshOwner>>,
     state: PathBuf,
     tenant: String,
     user: String,
@@ -31,14 +32,9 @@ struct Broker {
 
 type HttpError = (StatusCode, Json<Value>);
 
-impl Broker {
+impl AccountServer {
     fn error(&self, status: StatusCode, reason: &'static str) -> HttpError {
-        *self
-            .failures
-            .lock()
-            .expect("failure counter lock")
-            .entry(reason)
-            .or_default() += 1;
+        *self.failures.lock_unpoisoned().entry(reason).or_default() += 1;
         eprintln!(
             "{}",
             json!({"operation":"token_request","stage":"broker","reason":reason,"status":status.as_u16()})
@@ -66,7 +62,7 @@ impl Broker {
 }
 
 async fn tokens(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     body: Result<Json<TokenRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
@@ -95,9 +91,12 @@ async fn tokens(
     Ok(([("cache-control", "no-store")], Json(result)).into_response())
 }
 
-async fn metrics(State(broker): State<Broker>, headers: HeaderMap) -> Result<Response, HttpError> {
+async fn metrics(
+    State(broker): State<AccountServer>,
+    headers: HeaderMap,
+) -> Result<Response, HttpError> {
     broker.authorize(&headers)?;
-    let counters = broker.failures.lock().expect("failure counter lock");
+    let counters = crate::lock_unpoisoned(&broker.failures);
     let mut output: String = counters
         .iter()
         .map(|(reason, count)| {
@@ -153,7 +152,7 @@ pub async fn serve(
     store::atomic_write(&home.join("spawn-failed"), b"not-started")?;
     let tenant = vault.tenant.clone();
     let user = vault.user.clone();
-    let mut refresh = Owner {
+    let mut refresh = RefreshOwner {
         vault,
         rpc: None,
         home,
@@ -193,7 +192,7 @@ pub async fn serve(
         }
     }
     runtime.disable_cleanup(true);
-    let broker = Broker {
+    let broker = AccountServer {
         state: state.into(),
         tenant,
         user,

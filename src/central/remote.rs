@@ -17,22 +17,23 @@ mod display;
 mod migration;
 mod selection;
 
+pub(crate) use display::show;
 #[cfg(test)]
 use display::{DisplayRow, reset_fields, status_columns, usage_cells};
-pub use display::{show, whoami};
-pub use migration::migrate;
+pub(crate) use migration::migrate;
 pub(super) use migration::{local_alias_matches, require_local_handoff};
 #[cfg(test)]
 use migration::{prepare_auth, retire_local_holders, same_seat};
 pub(super) use selection::select_for_activation;
-pub use selection::{
-    capacity_recovery_candidate, effective_model, find_rate_limit_recovery_candidate, select,
-    select_codex_account, select_codex_account_for_model, select_for_codex,
+pub(crate) use selection::{
+    capacity_recovery_candidate, effective_model, find_rate_limit_recovery_candidate,
+    select_codex_account_for_model,
 };
+pub use selection::{select, select_for_codex};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub struct Connection {
+pub(crate) struct Connection {
     pub server: String,
     pub token_file: super::service_account::MachineCredential,
     pub user_id: String,
@@ -52,7 +53,7 @@ fn registration(path: &Path) -> Result<Option<Connection>> {
     }
     Ok(Some(serde_json::from_slice(&vault::private_read(path)?)?))
 }
-pub fn connection() -> Result<Option<Connection>> {
+pub(crate) fn connection() -> Result<Option<Connection>> {
     if let Some(connection) = super::service_account::connection()? {
         return Ok(Some(connection));
     }
@@ -92,7 +93,7 @@ fn browser(url: &str) -> Result<()> {
 /// Server aliases renew on the server, and an alias absent from the catalog is
 /// added there. Both run the OpenAI device login in a private server home.
 /// Without server registration, local login retains its old contract.
-pub fn login(
+pub(crate) fn login(
     alias: &str,
     label: Option<&str>,
     allow_adopt: bool,
@@ -571,7 +572,7 @@ fn server_login(
 
 /// Rename one of this user's server accounts. The account, its credentials
 /// and its label stay; only the alias changes.
-pub fn rename(old: &str, new: &str) -> Result<()> {
+pub(crate) fn rename(old: &str, new: &str) -> Result<()> {
     let old = store::validate_alias(old)?;
     let new = store::validate_alias(new)?;
     let Some(connection) = connection()? else {
@@ -652,7 +653,7 @@ pub fn rename(old: &str, new: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn connect(server: &str, name: Option<&str>, no_browser: bool) -> Result<()> {
+pub(crate) fn connect(server: &str, name: Option<&str>, no_browser: bool) -> Result<()> {
     transport::origin(server)?;
     if connection()?.is_some() || registration(&pending_path()?)?.is_some() {
         bail!("this machine is already connected; run codexctl disconnect --forget first");
@@ -827,7 +828,7 @@ pub(super) fn require_current_connection(expected: &Connection) -> Result<()> {
 }
 pub use super::resets::{Inventory as ResetInventory, Outcome as ResetOutcome};
 
-pub fn resets() -> Result<Option<ResetInventory>> {
+pub(crate) fn resets() -> Result<Option<ResetInventory>> {
     let Some(connection) = connection()? else {
         return Ok(None);
     };
@@ -845,7 +846,7 @@ pub fn resets() -> Result<Option<ResetInventory>> {
 }
 
 /// Retain the operation ID until its result is known, including across CLI restarts.
-pub fn redeem_reset(alias: &str) -> Result<api::ConsumeResetResponse> {
+pub(crate) fn redeem_reset(alias: &str) -> Result<api::ConsumeResetResponse> {
     if super::service_account::enabled()? {
         bail!("service jobs cannot redeem banked resets");
     }
@@ -911,13 +912,13 @@ pub fn redeem_reset(alias: &str) -> Result<api::ConsumeResetResponse> {
     Ok(result)
 }
 
-pub fn accounts() -> Result<Option<Vec<Account>>> {
+pub(crate) fn accounts() -> Result<Option<Vec<Account>>> {
     Ok(catalog()?.map(|c| c.accounts))
 }
 
 /// Explain unsupported pinning only for a known server alias. Local profile
 /// failures retain their own diagnostics and do not require account discovery.
-pub fn require_local_exec(alias: &str) -> Result<()> {
+pub(crate) fn require_local_exec(alias: &str) -> Result<()> {
     let alias = store::validate_alias(alias)?;
     if native::known_local_alias(alias)? {
         return Ok(());
@@ -946,7 +947,7 @@ pub fn require_local_exec(alias: &str) -> Result<()> {
 
 /// Offline list of known server aliases (from `.catalog.json` and local
 /// connection records) for shell completion. Never performs network I/O.
-pub fn cached_aliases() -> Vec<String> {
+pub(crate) fn cached_aliases() -> Vec<String> {
     let Ok(directory) = root() else {
         return Vec::new();
     };
@@ -1053,7 +1054,7 @@ fn catalog_with_timeout(timeout: Option<Duration>) -> Result<Option<Catalog>> {
     }))
 }
 // Display rows never enter the server catalog used by selection or recovery.
-pub fn devices(revoke: Option<&str>) -> Result<()> {
+pub(crate) fn devices(revoke: Option<&str>) -> Result<()> {
     let connection = connection()?.context("not connected to an account server")?;
     if let Some(id) = revoke {
         check(
@@ -1080,7 +1081,7 @@ pub fn devices(revoke: Option<&str>) -> Result<()> {
     }
     Ok(())
 }
-pub fn disconnect(forget: bool) -> Result<()> {
+pub(crate) fn disconnect(forget: bool) -> Result<()> {
     if super::service_account::enabled()? {
         bail!("service jobs have no saved machine connection to disconnect");
     }

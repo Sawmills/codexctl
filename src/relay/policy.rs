@@ -1,6 +1,7 @@
 //! Which upstream failures get retry advice, and how long a failure streak may
 //! keep advising before Codex is allowed to stop.
 
+use crate::MutexExt;
 use std::{
     collections::HashMap,
     hash::{BuildHasher, Hasher},
@@ -280,7 +281,7 @@ pub(super) struct RequestGuard {
 
 impl RequestGuard {
     pub(super) fn new(streaks: &Arc<Mutex<Streaks>>, thread: &str, now: Instant) -> Self {
-        streaks.lock().expect("streak lock").request(thread, now);
+        crate::lock_unpoisoned(streaks).request(thread, now);
         Self {
             streaks: streaks.clone(),
             thread: thread.to_owned(),
@@ -291,8 +292,7 @@ impl RequestGuard {
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         self.streaks
-            .lock()
-            .expect("streak lock")
+            .lock_unpoisoned()
             .finish_request(&self.thread, Instant::now());
     }
 }

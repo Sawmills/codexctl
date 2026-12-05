@@ -1,4 +1,5 @@
-//! Multi-user broker. One process and one persistent disk own every refresh token.
+//! Multi-user account server. Refresh owners keep every refresh token inside the server boundary.
+use crate::MutexExt;
 mod owner_request;
 
 use owner_request::{initialize_owner, recover_unhealthy_owners, token};
@@ -11,7 +12,7 @@ use owner_request::{
 
 use super::{
     catalog, enrollment, fast_path,
-    owner::{Owner, TokenFailure, TokenRequest, TokenResponse},
+    owner::{RefreshOwner, TokenFailure, TokenRequest, TokenResponse},
     relay_ingest::{AcceptedRelayEvent, RelayEvent, RelayMetrics, RelayTokenBucket},
     relogin,
     rpc::Rpc,
@@ -113,7 +114,7 @@ fn legacy_live_sessions() -> Option<usize> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Import {
+pub(super) struct Import {
     pub alias: String,
     pub label: Option<String>,
     pub auth: Value,
@@ -128,7 +129,7 @@ pub(super) struct AccountIndex {
     pub(super) user: String,
     pub(super) alias: String,
 }
-type Owners = BTreeMap<String, (AccountIndex, Arc<Mutex<Owner>>)>;
+type Owners = BTreeMap<String, (AccountIndex, Arc<Mutex<RefreshOwner>>)>;
 // Overlap retains a seat reservation even if UID evidence is missing or conflicts.
 // It is never permission to replace credentials.
 pub(super) fn overlaps(left: &Value, right: &Value) -> bool {
@@ -145,7 +146,7 @@ pub(super) fn overlaps(left: &Value, right: &Value) -> bool {
 }
 
 #[derive(Clone)]
-pub(super) struct Broker {
+pub(super) struct AccountServer {
     pub state: PathBuf,
     pub key: PathBuf,
     pub(super) binary: PathBuf,
@@ -180,7 +181,7 @@ pub(super) struct Broker {
     pub(super) login_holder_live: Arc<AtomicBool>,
     pub(super) registry: Option<Arc<std::sync::RwLock<RegistryState>>>,
 }
-impl Broker {
+impl AccountServer {
     /// Returns the shared PostgreSQL HA store when running in shared mode,
     /// or `None` when running on local single-host file storage.
     pub(super) fn shared_store(&self) -> Option<&CentralStore> {
@@ -190,8 +191,7 @@ impl Broker {
     fn relay_reject(&self, reason: &'static str) {
         *self
             .relay_metrics
-            .lock()
-            .expect("relay metric lock poisoned")
+            .lock_unpoisoned()
             .rejected
             .entry(reason)
             .or_default() += 1;
@@ -218,10 +218,7 @@ impl Broker {
                 })?
             }
             None => {
-                let mut metrics = self
-                    .relay_metrics
-                    .lock()
-                    .expect("relay metric lock poisoned");
+                let mut metrics = self.relay_metrics.lock_unpoisoned();
                 let bucket = metrics
                     .buckets
                     .entry(if capacity {
@@ -257,10 +254,7 @@ impl Broker {
                 return Ok(true);
             }
         };
-        let mut metrics = self
-            .relay_metrics
-            .lock()
-            .expect("relay metric lock poisoned");
+        let mut metrics = self.relay_metrics.lock_unpoisoned();
         *metrics.accepted.entry(key.clone()).or_default() += 1;
         if key.outcome == "exhausted" {
             metrics
@@ -271,17 +265,11 @@ impl Broker {
     }
 
     pub(super) fn login_holder(&self) -> String {
-        self.login_holder
-            .lock()
-            .expect("login holder lock poisoned")
-            .clone()
+        self.login_holder.lock_unpoisoned().clone()
     }
 
     fn replace_login_holder(&self, holder: String) {
-        *self
-            .login_holder
-            .lock()
-            .expect("login holder lock poisoned") = holder;
+        *self.login_holder.lock_unpoisoned() = holder;
     }
 }
 #[derive(Clone)]
@@ -427,7 +415,7 @@ fn shared_login_ready(
     local && reachable.is_none_or(|value| value) && (!central || holder_live)
 }
 
-pub(super) fn account_summary(owner: &Owner) -> Account {
+pub(super) fn account_summary(owner: &RefreshOwner) -> Account {
     let limits = owner.limits.as_ref().map(|v| &v["rateLimits"]);
     let usage = owner
         .limits
@@ -512,7 +500,7 @@ pub(super) async fn central_registry_devices_for_tenant(
         .collect()
 }
 
-impl Broker {
+impl AccountServer {
     pub(super) fn reject_unshared_workflow(&self, reason: &'static str) -> Option<HttpError> {
         self.shared_store()
             .map(|_| self.error(StatusCode::SERVICE_UNAVAILABLE, reason))
@@ -520,13 +508,13 @@ impl Broker {
 
     async fn ensure_refresh_owner(
         &self,
-        owner: &mut Owner,
+        owner: &mut RefreshOwner,
         imports: tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), HttpError> {
         if owner.refresh_enabled && owner.rpc.is_some() {
             return Ok(());
         }
-        // Shared-store token paths hold imports before Owner, matching import
+        // Shared-store token paths hold imports before RefreshOwner, matching import
         // workflows. File mode never takes this lock or launches on demand.
         if self.read_only
             || self.stopping.load(Ordering::Acquire)
@@ -645,7 +633,7 @@ impl Broker {
         Ok(())
     }
 
-    async fn save_owner_record(&self, owner: &mut Owner) -> Result<()> {
+    async fn save_owner_record(&self, owner: &mut RefreshOwner) -> Result<()> {
         let Some(central) = self.central.as_ref() else {
             return Ok(());
         };
@@ -654,7 +642,7 @@ impl Broker {
         Ok(())
     }
 
-    fn owner_record(owner: &Owner) -> Result<CredentialRecord> {
+    fn owner_record(owner: &RefreshOwner) -> Result<CredentialRecord> {
         Ok(CredentialRecord {
             account_id: account_key(&owner.vault.user, &owner.vault.alias),
             user_id: Some(owner.vault.user.clone()),
@@ -668,7 +656,7 @@ impl Broker {
         })
     }
 
-    async fn ensure_owner_record(&self, owner: &mut Owner) -> Result<()> {
+    async fn ensure_owner_record(&self, owner: &mut RefreshOwner) -> Result<()> {
         let Some(central) = self.central.as_ref() else {
             return Ok(());
         };
@@ -723,7 +711,7 @@ impl Broker {
         stage: &'static str,
         status: StatusCode,
     ) {
-        let mut failures = self.failures.lock().expect("metrics lock");
+        let mut failures = crate::lock_unpoisoned(&self.failures);
         let failure = failures.entry(reason).or_default();
         failure.count += 1;
         failure.last = chrono::Utc::now().timestamp();
@@ -810,14 +798,14 @@ impl Broker {
         &self,
         device: &vault::Device,
         alias: &str,
-    ) -> Result<Arc<Mutex<Owner>>, HttpError> {
+    ) -> Result<Arc<Mutex<RefreshOwner>>, HttpError> {
         self.owner_for_company_user(&device.user, alias).await
     }
     pub(super) async fn owner_for_company_user(
         &self,
         user: &str,
         alias: &str,
-    ) -> Result<Arc<Mutex<Owner>>, HttpError> {
+    ) -> Result<Arc<Mutex<RefreshOwner>>, HttpError> {
         self.resolve_alias(user, alias)
             .await?
             .map(|(_, refresh)| refresh)
@@ -834,7 +822,7 @@ impl Broker {
         &self,
         user: &str,
         alias: &str,
-    ) -> Result<Option<(String, Arc<Mutex<Owner>>)>, HttpError> {
+    ) -> Result<Option<(String, Arc<Mutex<RefreshOwner>>)>, HttpError> {
         let alias = normalize_alias(alias)
             .map_err(|_| self.error(StatusCode::BAD_REQUEST, "invalid_alias"))?;
         let entries = self.owners.read().await;
@@ -935,7 +923,7 @@ impl Broker {
     }
 }
 
-pub(super) async fn stop_removed_owner(owner: &mut Owner) -> Result<()> {
+pub(super) async fn stop_removed_owner(owner: &mut RefreshOwner) -> Result<()> {
     owner_request::fence_background_owner(owner);
     owner.retryable_unavailable = false;
     if let Some(rpc) = owner.rpc.as_mut() {
@@ -949,7 +937,7 @@ pub(super) async fn stop_removed_owner(owner: &mut Owner) -> Result<()> {
 
 /// Refuse durable deletion without loading credentials or treating a query
 /// failure as absence. The owner keeps its journal and process evidence.
-async fn stop_if_removed(central: &CentralStore, owner: &mut Owner) -> Result<bool> {
+async fn stop_if_removed(central: &CentralStore, owner: &mut RefreshOwner) -> Result<bool> {
     if !central.is_shared() {
         return Ok(false);
     }
@@ -965,8 +953,8 @@ async fn stop_if_removed(central: &CentralStore, owner: &mut Owner) -> Result<bo
 }
 
 async fn reconcile_owner_from_central(
-    broker: &Broker,
-    owner: &mut Owner,
+    broker: &AccountServer,
+    owner: &mut RefreshOwner,
     account_id: &str,
 ) -> Result<bool, HttpError> {
     let Some(central) = broker.shared_store() else {
@@ -1077,22 +1065,19 @@ async fn reconcile_owner_from_central(
 
 #[derive(Default)]
 pub(super) struct Settlements {
-    owners: StdMutex<Vec<Weak<Mutex<Owner>>>>,
+    owners: StdMutex<Vec<Weak<Mutex<RefreshOwner>>>>,
     changed: Notify,
 }
 
 struct SettlementGuard {
     registry: Arc<Settlements>,
-    owner: Weak<Mutex<Owner>>,
+    owner: Weak<Mutex<RefreshOwner>>,
 }
 
 impl Settlements {
-    fn mark(self: &Arc<Self>, owner: &Arc<Mutex<Owner>>) -> SettlementGuard {
+    fn mark(self: &Arc<Self>, owner: &Arc<Mutex<RefreshOwner>>) -> SettlementGuard {
         let owner = Arc::downgrade(owner);
-        self.owners
-            .lock()
-            .expect("settlement lock")
-            .push(owner.clone());
+        self.owners.lock_unpoisoned().push(owner.clone());
         self.changed.notify_waiters();
         SettlementGuard {
             registry: self.clone(),
@@ -1102,7 +1087,7 @@ impl Settlements {
 
     async fn admit<T>(
         &self,
-        owner: &Arc<Mutex<Owner>>,
+        owner: &Arc<Mutex<RefreshOwner>>,
         admission: impl Future<Output = T>,
     ) -> Result<T, ()> {
         let owner = Arc::downgrade(owner);
@@ -1113,8 +1098,7 @@ impl Settlements {
             changed.as_mut().enable();
             if self
                 .owners
-                .lock()
-                .expect("settlement lock")
+                .lock_unpoisoned()
                 .iter()
                 .any(|entry| entry.ptr_eq(&owner))
             {
@@ -1131,7 +1115,7 @@ impl Settlements {
 
 impl Drop for SettlementGuard {
     fn drop(&mut self) {
-        let mut owners = self.registry.owners.lock().expect("settlement lock");
+        let mut owners = crate::lock_unpoisoned(&self.registry.owners);
         if let Some(index) = owners.iter().position(|owner| owner.ptr_eq(&self.owner)) {
             owners.remove(index);
         }
@@ -1143,13 +1127,13 @@ impl Drop for SettlementGuard {
 /// How the fast path sees this replica's own owner.
 enum LocalOwner<'a> {
     /// Probe it without waiting; a busy owner hides its fence, so it misses.
-    Probe(&'a Arc<Mutex<Owner>>),
+    Probe(&'a Arc<Mutex<RefreshOwner>>),
     /// The caller holds the owner lock; the read still checks its local fence.
-    Locked(&'a Owner),
+    Locked(&'a RefreshOwner),
 }
 
 async fn fast_token(
-    broker: &Broker,
+    broker: &AccountServer,
     local: LocalOwner<'_>,
     account_id: &str,
     user: &str,
@@ -1212,7 +1196,11 @@ async fn fast_token(
 
 /// `need_all_windows`: a borrowed token's placement checks need the
 /// all-window maximum, which native usage cannot give.
-async fn refresh_legacy_usage(broker: &Broker, token: &mut TokenResponse, need_all_windows: bool) {
+async fn refresh_legacy_usage(
+    broker: &AccountServer,
+    token: &mut TokenResponse,
+    need_all_windows: bool,
+) {
     let Some(usage) = token.statusline_usage.as_ref() else {
         return;
     };
@@ -1241,7 +1229,10 @@ async fn refresh_legacy_usage(broker: &Broker, token: &mut TokenResponse, need_a
     token.statusline_usage = Some(crate::statusline::Usage::from_usage(&authoritative));
 }
 
-async fn accounts(State(broker): State<Broker>, headers: HeaderMap) -> Result<Response, HttpError> {
+async fn accounts(
+    State(broker): State<AccountServer>,
+    headers: HeaderMap,
+) -> Result<Response, HttpError> {
     let device = broker.authorize(&headers).await?;
     let result = account_catalog(&broker, &device.user, catalog::Freshness::Cached).await?;
     broker.authorize(&headers).await?;
@@ -1249,7 +1240,7 @@ async fn accounts(State(broker): State<Broker>, headers: HeaderMap) -> Result<Re
 }
 
 fn catalog_needs_reconcile(
-    owner: &Owner,
+    owner: &RefreshOwner,
     committed_revision: Option<i64>,
     read_only: bool,
     stopping: bool,
@@ -1268,7 +1259,7 @@ fn catalog_needs_reconcile(
 }
 
 pub(super) async fn account_catalog(
-    broker: &Broker,
+    broker: &AccountServer,
     user: &str,
     freshness: catalog::Freshness,
 ) -> Result<Vec<Account>, HttpError> {
@@ -1537,7 +1528,7 @@ pub(super) async fn account_catalog(
 }
 
 async fn import(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     body: Result<Json<Import>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
@@ -1564,7 +1555,7 @@ async fn import(
             .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "import_unavailable"))??;
     Ok(([("cache-control", "no-store")], Json(result)).into_response())
 }
-impl Broker {
+impl AccountServer {
     fn storage_admission_failure(&self, error: anyhow::Error) -> HttpError {
         if error.is::<super::storage::AccountRemoved>() {
             return self.error(StatusCode::NOT_FOUND, "account_removed");
@@ -1576,8 +1567,8 @@ impl Broker {
     }
     async fn lock_import_owner<'a>(
         &self,
-        owner: &'a Mutex<Owner>,
-    ) -> Result<tokio::sync::MutexGuard<'a, Owner>, HttpError> {
+        owner: &'a Mutex<RefreshOwner>,
+    ) -> Result<tokio::sync::MutexGuard<'a, RefreshOwner>, HttpError> {
         // Admission audits every local journal, including possible identity
         // changes. Refuse an unstable inventory instead of holding imports
         // while waiting for native work; existing accounts can still serve.
@@ -1600,8 +1591,8 @@ impl Broker {
         user: &str,
         input: Import,
     ) -> Result<Account, HttpError> {
-        // Lock order is imports, then Owner. Token requests take the same
-        // imports guard before locking their selected Owner.
+        // Lock order is imports, then RefreshOwner. Token requests take the same
+        // imports guard before locking their selected RefreshOwner.
         let import_guard = self.imports.lock().await;
         self.import_account_locked(&import_guard, permit, user, input)
             .await
@@ -1974,12 +1965,15 @@ impl Broker {
             .await
     }
 }
-async fn me(State(broker): State<Broker>, headers: HeaderMap) -> Result<Json<Value>, HttpError> {
+async fn me(
+    State(broker): State<AccountServer>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, HttpError> {
     let device = broker.authorize(&headers).await?;
     Ok(Json(json!({"id":device.user})))
 }
 async fn devices(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, HttpError> {
     let current = broker.authorize(&headers).await?;
@@ -2000,11 +1994,11 @@ async fn devices(
     )))
 }
 #[derive(Deserialize, Serialize)]
-pub struct RevokeDevice {
+pub(super) struct RevokeDevice {
     pub id: String,
 }
 async fn revoke_device(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     Json(input): Json<RevokeDevice>,
 ) -> Result<StatusCode, HttpError> {
@@ -2033,7 +2027,7 @@ pub(super) use super::storage::MachineRevoke as RevokeOutcome;
 /// Both browser and machine callers use the same scoped CAS and limiter retirement.
 /// Errors are recorded by the caller so each attempt counts once under its own reasons.
 pub(super) async fn revoke_machine(
-    broker: &Broker,
+    broker: &AccountServer,
     tenant: &str,
     user: &str,
     id: &str,
@@ -2099,11 +2093,10 @@ pub(super) fn log_dashboard_failure(stage: &'static str, error: &anyhow::Error) 
     );
 }
 
-async fn metrics(State(broker): State<Broker>) -> Result<Response, HttpError> {
+async fn metrics(State(broker): State<AccountServer>) -> Result<Response, HttpError> {
     let mut output: String = broker
         .failures
-        .lock()
-        .expect("metrics lock")
+        .lock_unpoisoned()
         .iter()
         .map(|(reason, count)| {
             format!("codexctl_central_failed_requests_total{{reason=\"{reason}\"}} {}\ncodexctl_central_last_failure_timestamp_seconds{{reason=\"{reason}\"}} {}\n", count.count, count.last)
@@ -2118,10 +2111,7 @@ async fn metrics(State(broker): State<Broker>) -> Result<Response, HttpError> {
         "codexctl_central_ownership_unresolved{{reason=\"recovery_failed\"}} {}\n",
         u8::from(broker.ownership_unresolved.load(Ordering::Acquire))
     ));
-    let relay_metrics = broker
-        .relay_metrics
-        .lock()
-        .expect("relay metric lock poisoned");
+    let relay_metrics = broker.relay_metrics.lock_unpoisoned();
     output.push_str("# TYPE codexctl_central_relay_capacity_events_total counter\n");
     for (key, count) in &relay_metrics.accepted {
         output.push_str(&format!(
@@ -2150,7 +2140,7 @@ async fn metrics(State(broker): State<Broker>) -> Result<Response, HttpError> {
 }
 
 async fn relay_capacity_event(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     request: Request,
 ) -> Result<StatusCode, HttpError> {
     let device = broker.authorize(request.headers()).await?;
@@ -2170,7 +2160,7 @@ async fn relay_capacity_event(
     }
     Ok(StatusCode::NO_CONTENT)
 }
-async fn observe(State(broker): State<Broker>, request: Request, next: Next) -> Response {
+async fn observe(State(broker): State<AccountServer>, request: Request, next: Next) -> Response {
     let response = next.run(request).await;
     if (response.status().is_client_error() || response.status().is_server_error())
         && response.extensions().get::<FailureReason>().is_none()
@@ -2179,7 +2169,7 @@ async fn observe(State(broker): State<Broker>, request: Request, next: Next) -> 
     }
     response
 }
-async fn ready(State(broker): State<Broker>) -> Response {
+async fn ready(State(broker): State<AccountServer>) -> Response {
     let local = users(&broker.state).is_ok() && vault::devices(&broker.state).is_ok();
     let reachable = match broker.central.as_ref() {
         Some(store) => Some(store.reachable().await),
@@ -2211,7 +2201,7 @@ async fn ready(State(broker): State<Broker>) -> Response {
         .into_response()
 }
 
-pub(super) fn readiness(broker: &Broker) -> StatusCode {
+pub(super) fn readiness(broker: &AccountServer) -> StatusCode {
     let local = users(&broker.state).is_ok() && vault::devices(&broker.state).is_ok();
     if !shared_login_ready(
         local,
@@ -2243,7 +2233,7 @@ async fn hydrate_accounts(
         let account_state = state.join("accounts").join(&id);
         let replace = if account_state.join("vault.enc").exists() {
             let local = vault::load(&account_state, key)?;
-            let baseline = match Owner::read_shared_revision(&account_state) {
+            let baseline = match RefreshOwner::read_shared_revision(&account_state) {
                 Ok(revision) => Some(revision.unwrap_or(local.revision)),
                 Err(_) => {
                     quarantined.insert(id.clone());
@@ -2350,7 +2340,7 @@ pub(super) fn previous_owner_exited(home: &Path) -> Result<()> {
     pid_evidence
 }
 
-pub(super) fn prepare_owner(state: &Path, key: &Path, read_only: bool) -> Result<Owner> {
+pub(super) fn prepare_owner(state: &Path, key: &Path, read_only: bool) -> Result<RefreshOwner> {
     let vault = vault::load(state, key)?;
     vault::validate_auth(&vault.auth)?;
     let home = state.join("runtime");
@@ -2367,7 +2357,7 @@ pub(super) fn prepare_owner(state: &Path, key: &Path, read_only: bool) -> Result
         store::atomic_write(&home.join("auth.json"), &serde_json::to_vec(&vault.auth)?)?;
         store::atomic_write(&home.join("spawn-failed"), b"not-started")?;
     }
-    let mut owner = Owner {
+    let mut owner = RefreshOwner {
         vault,
         rpc: None,
         home,
@@ -2379,7 +2369,7 @@ pub(super) fn prepare_owner(state: &Path, key: &Path, read_only: bool) -> Result
         retry_started: None,
         retry_failures: 0,
         recovery_generation: 0,
-        shared_revision: Owner::read_shared_revision(state)?,
+        shared_revision: RefreshOwner::read_shared_revision(state)?,
         routing_refused: false,
         refresh_enabled: !read_only,
         limits: None,
@@ -2396,7 +2386,7 @@ pub(super) fn prepare_owner(state: &Path, key: &Path, read_only: bool) -> Result
     Ok(owner)
 }
 pub(super) async fn launch_owner(
-    owner: &mut Owner,
+    owner: &mut RefreshOwner,
     binary: &Path,
     proof: relogin::ClearedIdentity<'_>,
 ) -> Result<()> {
@@ -2405,7 +2395,7 @@ pub(super) async fn launch_owner(
 }
 
 fn spawn_owner(
-    owner: &mut Owner,
+    owner: &mut RefreshOwner,
     binary: &Path,
     proof: relogin::ClearedIdentity<'_>,
 ) -> Result<()> {
@@ -2442,7 +2432,7 @@ fn spawn_owner(
 }
 
 async fn launch_startup_owner(
-    owner: &mut Owner,
+    owner: &mut RefreshOwner,
     binary: &Path,
     imports: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<()> {
@@ -2608,7 +2598,7 @@ async fn recover_startup_owners(
             Ok(o) => o,
             Err(_) => {
                 recovery_failures += 1;
-                Owner {
+                RefreshOwner {
                     vault: account_vault,
                     rpc: None,
                     home: entry.path().join("runtime"),
@@ -2782,7 +2772,7 @@ fn validate_metrics_token_file(metrics_token_file: Option<&Path>) -> Result<()> 
 }
 
 async fn spawn_login_holder_heartbeat(
-    broker: &Broker,
+    broker: &AccountServer,
     mut holder_stop_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<Option<tokio::task::JoinHandle<()>>> {
     let Some(shared) = broker.central.as_ref() else {
@@ -2848,7 +2838,7 @@ async fn spawn_login_holder_heartbeat(
     })))
 }
 
-fn spawn_background_recovery(broker: &Broker) -> tokio::task::JoinHandle<()> {
+fn spawn_background_recovery(broker: &AccountServer) -> tokio::task::JoinHandle<()> {
     let recovery_broker = broker.clone();
     tokio::spawn(async move {
         if !recovery_broker.background_recovery {
@@ -2872,7 +2862,7 @@ fn spawn_background_recovery(broker: &Broker) -> tokio::task::JoinHandle<()> {
 }
 
 async fn shutdown_owners_and_holder(
-    broker: &Broker,
+    broker: &AccountServer,
     recovery_task: tokio::task::JoinHandle<()>,
     holder_task: Option<tokio::task::JoinHandle<()>>,
     holder_stop: tokio::sync::oneshot::Sender<()>,
@@ -2968,7 +2958,7 @@ pub async fn serve(config: ServeConfig<'_>) -> Result<()> {
     let browser_sessions_available =
         probe_browser_sessions(central.as_ref(), sso.is_some()).await?;
     validate_metrics_token_file(config.metrics_token_file)?;
-    let broker = Broker {
+    let broker = AccountServer {
         activity: Arc::default(),
         state: config.state.into(),
         key: config.key.into(),
@@ -3074,13 +3064,13 @@ fn background_recovery_enabled() -> bool {
         })
 }
 
-impl Broker {
+impl AccountServer {
     /// A file-mode broker over prepared owners, for tests outside this module.
     #[cfg(test)]
     pub(super) fn testing(
         state: PathBuf,
         key: PathBuf,
-        owners: Vec<(String, AccountIndex, Owner)>,
+        owners: Vec<(String, AccountIndex, RefreshOwner)>,
         catalog: catalog::Reader,
     ) -> Self {
         Self {
@@ -3125,7 +3115,7 @@ impl Broker {
 }
 
 /// The machine-facing API. The dashboard and enrollment routes are added by `serve`.
-pub(super) fn api_routes() -> Router<Broker> {
+pub(super) fn api_routes() -> Router<AccountServer> {
     Router::new()
         .route("/v1/token", post(token))
         .route("/v1/accounts", get(accounts).post(import))
@@ -3236,7 +3226,7 @@ mod tests {
                 .await
                 .unwrap();
         central.migrate().await.unwrap();
-        let broker = Broker {
+        let broker = AccountServer {
             state,
             key,
             binary,

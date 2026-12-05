@@ -28,7 +28,7 @@ async fn postgres_fixture(base: &str) -> (Fixture, Arc<tokio_postgres::Client>, 
             .unwrap();
     }
     for (_, owner) in f.broker.owners.read().await.values() {
-        let record = Broker::owner_record(&*owner.lock().await).unwrap();
+        let record = AccountServer::owner_record(&*owner.lock().await).unwrap();
         central.save_account(&record).await.unwrap();
         // The fixture's native import has already proved its workspace route.
         let revision = vault::digest(&serde_json::to_vec(&record.vault["auth"]).unwrap());

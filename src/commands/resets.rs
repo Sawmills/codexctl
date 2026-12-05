@@ -17,7 +17,7 @@ use crate::profile;
 /// `codexctl resets` — list banked resets across every saved profile.
 pub fn run_list() -> Result<()> {
     #[cfg(feature = "central-prototype")]
-    let server = codexctl::central::remote::resets()?;
+    let server = crate::central::remote::resets()?;
     #[allow(unused_mut)]
     let mut profiles = profile::list_profiles()?;
     #[cfg(feature = "central-prototype")]
@@ -39,9 +39,9 @@ pub fn run_list() -> Result<()> {
     let server_mode = false;
     #[cfg(feature = "central-prototype")]
     if let Some(server) = server {
-        let active = codexctl::central::native::active_alias()?;
+        let active = crate::central::native::active_alias()?;
         for account in server.accounts {
-            use codexctl::central::remote::ResetOutcome as Outcome;
+            use crate::central::remote::ResetOutcome as Outcome;
             let is_active = active.as_deref() == Some(&account.alias);
             rows.push(match account.outcome {
                 Outcome::Read {
@@ -202,15 +202,15 @@ pub fn run_redeem(alias: Option<&str>, assume_yes: bool, credit_id: Option<&str>
         Some(alias) => alias.to_string(),
         None => {
             #[cfg(feature = "central-prototype")]
-            let active = codexctl::central::native::active_alias()?.or(profile::get_active()?);
+            let active = crate::central::native::active_alias()?.or(profile::get_active()?);
             #[cfg(not(feature = "central-prototype"))]
             let active = profile::get_active()?;
             active.context("no active account; pass an alias: codexctl resets --redeem <alias>")?
         }
     };
     #[cfg(feature = "central-prototype")]
-    if !codexctl::central::native::known_local_alias(&alias)?
-        && let Some(inventory) = codexctl::central::remote::resets()?
+    if !crate::central::native::known_local_alias(&alias)?
+        && let Some(inventory) = crate::central::remote::resets()?
         && inventory
             .accounts
             .iter()
@@ -228,7 +228,7 @@ pub fn run_redeem(alias: Option<&str>, assume_yes: bool, credit_id: Option<&str>
         {
             bail!("redemption cancelled");
         }
-        let response = codexctl::central::remote::redeem_reset(&alias)?;
+        let response = crate::central::remote::redeem_reset(&alias)?;
         report_outcome(&alias, &response);
         return Ok(());
     }

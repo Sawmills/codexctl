@@ -155,7 +155,7 @@ async fn local_display_rows(
     .map(|rows| rows.into_iter().flatten().collect())
 }
 
-pub fn show(status: bool, filter: Option<api::BillingClass>, json: bool) -> Result<bool> {
+pub(crate) fn show(status: bool, filter: Option<api::BillingClass>, json: bool) -> Result<bool> {
     let Some(catalog) = catalog()? else {
         return Ok(false);
     };
@@ -366,12 +366,4 @@ fn display_alias(alias: &str, is_active: bool) -> String {
     } else {
         alias.to_owned()
     }
-}
-
-pub fn whoami() -> Result<bool> {
-    let Some(alias) = native::active_alias()? else {
-        return Ok(false);
-    };
-    println!("{alias} [server]");
-    Ok(true)
 }

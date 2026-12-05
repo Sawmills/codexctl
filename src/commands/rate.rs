@@ -1,8 +1,8 @@
 //! Read-only log aggregation. Account usage comes from the existing status command,
 //! keeping its local/server account selection and credential handling in one place.
+use crate::status_json::AccountStatus;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, SecondsFormat, Utc};
-use codexctl::status_json::AccountStatus;
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use regex::Regex;
 use rusqlite::{Connection, OpenFlags};
@@ -75,8 +75,8 @@ pub fn run(json: bool, minutes: u32) -> Result<()> {
     let host_account = accounts
         .iter()
         .find(|account| {
-            matches!(account.source, codexctl::status_json::Source::Server)
-                && matches!(account.state, codexctl::status_json::State::Active)
+            matches!(account.source, crate::status_json::Source::Server)
+                && matches!(account.state, crate::status_json::State::Active)
         })
         .map(|account| account.alias.as_str());
     let snapshot = ownership::snapshot(host_account);
@@ -176,7 +176,7 @@ fn collect_report(
     let mut totals: BTreeMap<Option<String>, AccountRate> = BTreeMap::new();
     for account in accounts
         .iter()
-        .filter(|account| matches!(account.source, codexctl::status_json::Source::Server))
+        .filter(|account| matches!(account.source, crate::status_json::Source::Server))
     {
         totals.insert(
             Some(account.alias.clone()),
@@ -356,7 +356,7 @@ fn process_pid(process: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codexctl::{profile::Meta, status_json::Source};
+    use crate::{profile::Meta, status_json::Source};
     use serde_json::json;
 
     fn weekly_account() -> AccountStatus {

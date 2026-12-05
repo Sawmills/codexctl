@@ -18,8 +18,8 @@ mod app_auth;
 mod config_file;
 mod history;
 mod launch;
-pub use app_auth::{
-    AppAuthAction, AppAuthSnapshot, refuse_app_auth, refuse_while_enabled, run as run_app_auth,
+pub(crate) use app_auth::{
+    AppAuthAction, refuse_app_auth, refuse_while_enabled, run as run_app_auth,
     snapshot as app_auth_snapshot,
 };
 use config_file::{
@@ -32,7 +32,7 @@ use config_file::{
     remove_active_pointer_with, remove_pointer_then_marker_with, restore_active_pointer,
     write_pointer_after_connection,
 };
-pub use history::print_history;
+pub(crate) use history::print_history;
 #[cfg(test)]
 use history::{
     ACTIVE_HISTORY, ACTIVE_HISTORY_LIMIT, ACTIVE_HISTORY_ROTATED, ActiveHistoryEntry,
@@ -41,9 +41,9 @@ use history::{
 use history::{PointerCause, append_active_history, remove_active_pointer_audited};
 pub(super) use launch::LaunchSignals;
 #[cfg(feature = "central-prototype")]
-pub use launch::pinned_arguments;
+pub(crate) use launch::pinned_arguments;
 pub(super) use launch::sweep_stale_launches;
-pub use launch::{PinnedLaunch, launch_owners, prepare_included_codex, run_pinned_codex};
+pub(crate) use launch::{PinnedLaunch, launch_owners, prepare_included_codex, run_pinned_codex};
 
 pub(super) const PROVIDER: &str = "codexctl-central";
 const ACTIVE_POINTER: &str = ".active-account";
@@ -112,7 +112,7 @@ pub(super) fn native_lock(directory: &Path) -> Result<vault::Lock> {
         }
     }
 }
-pub fn require_local_mode() -> Result<()> {
+pub(crate) fn require_local_mode() -> Result<()> {
     require_local_mode_from(&config::default_paths()?)
 }
 fn require_local_mode_from(paths: &config::Paths) -> Result<()> {
@@ -137,12 +137,12 @@ fn require_local_mode_from(paths: &config::Paths) -> Result<()> {
 }
 
 #[must_use = "keep this guard alive for the complete local credential operation"]
-pub struct LocalOperation {
+pub(crate) struct LocalOperation {
     _guard: std::fs::File,
     paths: config::Paths,
 }
 
-pub fn local_operation(paths: &config::Paths) -> Result<LocalOperation> {
+pub(crate) fn local_operation(paths: &config::Paths) -> Result<LocalOperation> {
     require_local_mode_from(paths)?;
     let operation = local_lease(paths)?;
     operation.revalidate()?;
@@ -150,7 +150,7 @@ pub fn local_operation(paths: &config::Paths) -> Result<LocalOperation> {
 }
 
 /// Restore the local provider and retain a lease through its credential swap.
-pub fn local_selection() -> Result<LocalOperation> {
+pub(crate) fn local_selection() -> Result<LocalOperation> {
     let operation = local_lease(&config::default_paths()?)?;
     deactivate()?;
     operation.revalidate()?;
@@ -210,7 +210,7 @@ fn spawn_child_with_lease(
 }
 
 /// Whether this home's active provider is the account server.
-pub fn central_active() -> Result<bool> {
+pub(crate) fn central_active() -> Result<bool> {
     let paths = config::default_paths()?;
     let marker = paths.codexctl_dir().join("central/.native-active.json");
     if !marker.try_exists()? {
@@ -225,7 +225,7 @@ pub fn central_active() -> Result<bool> {
 /// Reject resuming a saved session whose rollout records another provider
 /// before launching `codexctl-central`, since Codex >= 0.171 refuses to change
 /// `model_provider` on `thread/resume`.
-pub fn require_central_resume_compatible(
+pub(crate) fn require_central_resume_compatible(
     home: &Path,
     args: &[String],
     pinned_alias: Option<&str>,
@@ -243,7 +243,7 @@ pub fn require_central_resume_compatible(
 
 /// Launch the active server account with `codexctl-central`.
 /// Local account launches remain the caller's responsibility.
-pub fn run_codex(args: &[String]) -> Result<Option<i32>> {
+pub(crate) fn run_codex(args: &[String]) -> Result<Option<i32>> {
     use std::os::unix::process::ExitStatusExt;
     let paths = config::default_paths()?;
     let directory = paths.codexctl_dir().join("central");
@@ -772,7 +772,7 @@ fn token_needs_refresh(path: &Path, connection: &Connection) -> Result<bool> {
         .is_some_and(|expiry| expiry.saturating_sub(chrono::Utc::now().timestamp()) < 3600))
 }
 
-pub fn print_token(path: &Path) -> Result<()> {
+pub(crate) fn print_token(path: &Path) -> Result<()> {
     if let Some(pinned) = launch::inherited_connection()?
         && pinned != path
     {
@@ -802,7 +802,7 @@ pub fn print_token(path: &Path) -> Result<()> {
     let _lock = native_lock(directory)?;
     finish_token(path, &connection, token, None)
 }
-pub fn print_active_token() -> Result<()> {
+pub(crate) fn print_active_token() -> Result<()> {
     if let Some(path) = launch::inherited_connection()? {
         return print_token(&path);
     }
@@ -828,7 +828,7 @@ pub fn print_active_token() -> Result<()> {
     finish_token(&path, &connection, token, Some(&alias))
 }
 /// Change the host relay route without touching account or billing selection.
-pub fn configure_relay(listen: Option<std::net::SocketAddr>) -> Result<()> {
+pub(crate) fn configure_relay(listen: Option<std::net::SocketAddr>) -> Result<()> {
     if std::env::var_os("CODEX_HOME").is_some()
         || std::env::var_os("CODEXCTL_PINNED_ALIAS").is_some()
     {
@@ -846,7 +846,7 @@ pub fn configure_relay(listen: Option<std::net::SocketAddr>) -> Result<()> {
 }
 
 /// Resolve explicit unmigrated local names without requiring an online catalog.
-pub fn known_local_alias(alias: &str) -> Result<bool> {
+pub(crate) fn known_local_alias(alias: &str) -> Result<bool> {
     if AccountRef::parse(alias)?.is_borrowed() {
         return Ok(false);
     }
@@ -862,7 +862,7 @@ pub fn known_local_alias(alias: &str) -> Result<bool> {
     Ok(false)
 }
 
-pub fn activate(
+pub(crate) fn activate(
     alias: Option<&str>,
     allow_billing: bool,
     allow_resets: bool,
@@ -1405,7 +1405,7 @@ pub(super) fn remove_managed_connection(
     }
     Ok(())
 }
-pub fn active_alias() -> Result<Option<String>> {
+pub(crate) fn active_alias() -> Result<Option<String>> {
     let home = codex_home()?;
     let doc = document(&home)?;
     if doc.get("model_provider").and_then(Item::as_str) != Some(PROVIDER) {
@@ -1435,7 +1435,7 @@ pub fn active_alias() -> Result<Option<String>> {
 
 /// Session repair has explicit actions, so a dry run can never imply a write.
 #[derive(Clone, Copy, clap::Subcommand)]
-pub enum SessionProviderAction {
+pub(crate) enum SessionProviderAction {
     /// List old sessions and open-file skips without changing rollouts or backups.
     DryRun,
     /// Rewrite old providers after saving private original metadata lines.
@@ -1444,7 +1444,7 @@ pub enum SessionProviderAction {
     Restore,
 }
 
-pub fn session_provider(action: SessionProviderAction) -> Result<()> {
+pub(crate) fn session_provider(action: SessionProviderAction) -> Result<()> {
     let paths = config::default_paths()?;
     let _mode = vault::mode_lock(
         &paths.codexctl_dir().join("central"),

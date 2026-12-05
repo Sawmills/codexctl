@@ -15,7 +15,7 @@ const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250)
 const FAILED_SETTLEMENT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
 const MAX_FAILED_SETTLEMENTS: u8 = 3;
 
-pub(super) async fn initialize_owner(owner: &mut Owner) -> Result<()> {
+pub(super) async fn initialize_owner(owner: &mut RefreshOwner) -> Result<()> {
     owner
         .rpc
         .as_mut()
@@ -52,7 +52,7 @@ enum BillingRead {
     Recent,
 }
 
-impl Owner {
+impl RefreshOwner {
     pub(in crate::central) async fn tokens(
         &mut self,
         request: TokenRequest,
@@ -124,7 +124,7 @@ impl Owner {
 }
 
 struct NativeRead<'a> {
-    owner: &'a mut Owner,
+    owner: &'a mut RefreshOwner,
     device: Option<&'a str>,
     lease_lost: Option<&'a AtomicBool>,
     retried: bool,
@@ -486,7 +486,10 @@ impl NativeRead<'_> {
 // Settlement may finish a refresh after the request deadline. Keep the stopped
 // RPC attached through snapshot so its final journal is read as this owner's
 // output (including refresh-only rotations with unchanged access claims).
-async fn settled_owner_record(owner: &mut Owner, before: &Vault) -> Result<CredentialRecord> {
+async fn settled_owner_record(
+    owner: &mut RefreshOwner,
+    before: &Vault,
+) -> Result<CredentialRecord> {
     if let Some(rpc) = owner.rpc.as_mut()
         && !rpc.process_exited()
     {
@@ -495,7 +498,7 @@ async fn settled_owner_record(owner: &mut Owner, before: &Vault) -> Result<Crede
     stopped_owner_record(owner, before)
 }
 
-fn stopped_owner_record(owner: &mut Owner, before: &Vault) -> Result<CredentialRecord> {
+fn stopped_owner_record(owner: &mut RefreshOwner, before: &Vault) -> Result<CredentialRecord> {
     owner.snapshot()?;
     if serde_json::to_value(&owner.vault)? != serde_json::to_value(before)? {
         owner.vault.revision = owner
@@ -505,7 +508,7 @@ fn stopped_owner_record(owner: &mut Owner, before: &Vault) -> Result<CredentialR
             .max(1);
     }
     vault::save(&owner.state, &owner.key, &owner.vault)?;
-    let record = Broker::owner_record(owner)?;
+    let record = AccountServer::owner_record(owner)?;
     owner.rpc = None;
     owner.refresh_enabled = false;
     Ok(record)
@@ -519,7 +522,11 @@ struct BackgroundSettlement {
 }
 
 impl BackgroundSettlement {
-    async fn record(&mut self, owner: &mut Owner, before: &Vault) -> Result<CredentialRecord> {
+    async fn record(
+        &mut self,
+        owner: &mut RefreshOwner,
+        before: &Vault,
+    ) -> Result<CredentialRecord> {
         if let Some(rpc) = owner.rpc.as_mut() {
             if self.failed_attempts >= MAX_FAILED_SETTLEMENTS {
                 if rpc.kill_and_reap().await? {
@@ -544,7 +551,7 @@ impl BackgroundSettlement {
     }
 }
 
-async fn settle_foreground(owner: &mut Owner, before: &Vault) -> Result<CredentialRecord> {
+async fn settle_foreground(owner: &mut RefreshOwner, before: &Vault) -> Result<CredentialRecord> {
     tokio::time::timeout(
         FAILED_SETTLEMENT_DEADLINE,
         settled_owner_record(owner, before),
@@ -554,7 +561,7 @@ async fn settle_foreground(owner: &mut Owner, before: &Vault) -> Result<Credenti
 }
 
 async fn abandon_background_recovery(
-    owner_ref: Arc<Mutex<Owner>>,
+    owner_ref: Arc<Mutex<RefreshOwner>>,
     recovery_generation: u64,
     renew_done: Arc<AtomicBool>,
     renew_task: Option<tokio::task::JoinHandle<()>>,
@@ -574,7 +581,7 @@ async fn abandon_background_recovery(
 
 /// Owned state transferred to deferred background settlement for a refresh owner.
 pub(super) struct BackgroundRecovery {
-    pub(super) owner_ref: Arc<Mutex<Owner>>,
+    pub(super) owner_ref: Arc<Mutex<RefreshOwner>>,
     pub(super) settlements: Arc<Settlements>,
     pub(super) central: Option<CentralStore>,
     pub(super) lease: Option<crate::central::storage::Lease>,
@@ -867,7 +874,9 @@ pub(super) async fn settle_background_recovery(task: BackgroundRecovery) {
 
 /// Preserve Tokio's fair queue and expose actual pending token admissions.
 /// The scope guard clears the activity gauge on acquisition or cancellation.
-async fn lock_token_owner(owner: &Mutex<Owner>) -> tokio::sync::MutexGuard<'_, Owner> {
+async fn lock_token_owner(
+    owner: &Mutex<RefreshOwner>,
+) -> tokio::sync::MutexGuard<'_, RefreshOwner> {
     let mut waiting = None;
     let mut lock = std::pin::pin!(owner.lock());
     let owner = std::future::poll_fn(|cx| match lock.as_mut().poll(cx) {
@@ -882,7 +891,10 @@ async fn lock_token_owner(owner: &Mutex<Owner>) -> tokio::sync::MutexGuard<'_, O
     owner
 }
 
-fn parse_session_id<'a>(broker: &Broker, headers: &'a HeaderMap) -> Result<&'a str, HttpError> {
+fn parse_session_id<'a>(
+    broker: &AccountServer,
+    headers: &'a HeaderMap,
+) -> Result<&'a str, HttpError> {
     let session_id = match headers.get("x-codexctl-session") {
         Some(value) => value
             .to_str()
@@ -899,8 +911,8 @@ fn parse_session_id<'a>(broker: &Broker, headers: &'a HeaderMap) -> Result<&'a s
 }
 
 async fn maybe_recover_owner_on_demand(
-    broker: &Broker,
-    owner: &Arc<Mutex<Owner>>,
+    broker: &AccountServer,
+    owner: &Arc<Mutex<RefreshOwner>>,
     account_id: Option<String>,
 ) -> Result<(), HttpError> {
     let worker = broker.clone();
@@ -936,8 +948,8 @@ async fn maybe_recover_owner_on_demand(
 }
 
 struct LeasedTokenAttempt {
-    worker: Broker,
-    owner_ref: Arc<Mutex<Owner>>,
+    worker: AccountServer,
+    owner_ref: Arc<Mutex<RefreshOwner>>,
     permit: tokio::sync::OwnedSemaphorePermit,
     lender_alias: Option<String>,
     request: TokenRequest,
@@ -970,9 +982,9 @@ async fn execute_leased_token_attempt(
                 if let Ok(owner) = owner_ref.try_lock() {
                     break (Some(imports), owner);
                 }
-                // Keep the fair Owner queue position when admission is free.
-                // Never await imports with Owner held: an importer may already
-                // hold imports while waiting for this Owner.
+                // Keep the fair RefreshOwner queue position when admission is free.
+                // Never await imports with RefreshOwner held: an importer may already
+                // hold imports while waiting for this RefreshOwner.
                 drop(imports);
                 let owner = lock_token_owner(&owner_ref).await;
                 if let Ok(imports) = worker.imports.try_lock() {
@@ -1547,7 +1559,7 @@ struct TokenDelivery<'a> {
 }
 
 async fn finalize_token_delivery(
-    broker: &Broker,
+    broker: &AccountServer,
     delivery: TokenDelivery<'_>,
 ) -> Result<Response, HttpError> {
     let TokenDelivery {
@@ -1632,7 +1644,7 @@ async fn finalize_token_delivery(
 }
 
 pub(super) async fn token(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     body: Result<Json<TokenRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
@@ -1808,7 +1820,7 @@ pub(super) async fn token(
 /// Evidence for the credential this request is about to publish. Only a
 /// completed routing check on that exact revision counts.
 fn observation(
-    owner: &Owner,
+    owner: &RefreshOwner,
     token: &Result<TokenResponse, TokenFailure>,
     observed_from: std::time::Instant,
 ) -> Option<fast_path::Observation> {
@@ -1847,13 +1859,13 @@ pub(super) struct LeaseWindow {
     signal: Arc<Notify>,
 }
 
-pub(super) fn fence_background_owner(owner: &mut Owner) {
+pub(super) fn fence_background_owner(owner: &mut RefreshOwner) {
     owner.available = false;
     owner.refresh_enabled = false;
     owner.routing_refused = true;
 }
 
-fn fence_background_probe(owner: &mut Owner) {
+fn fence_background_probe(owner: &mut RefreshOwner) {
     owner.available = false;
     owner.refresh_enabled = false;
 }
@@ -1891,7 +1903,7 @@ where
     }
 }
 
-pub(super) async fn terminate_lost_import(owner: &mut Owner) {
+pub(super) async fn terminate_lost_import(owner: &mut RefreshOwner) {
     // Closing the RPC is the first action after lease loss. This prevents an
     // in-flight account/read from rotating credentials after a successor
     // acquires the account lease.
@@ -1901,13 +1913,13 @@ pub(super) async fn terminate_lost_import(owner: &mut Owner) {
     fence_background_owner(owner);
 }
 
-impl Broker {
+impl AccountServer {
     pub(super) async fn verify_migrated_owner(
         &self,
         import_guard: &tokio::sync::MutexGuard<'_, ()>,
         permit: tokio::sync::OwnedSemaphorePermit,
-        owner_ref: Arc<Mutex<Owner>>,
-        mut owner: tokio::sync::OwnedMutexGuard<Owner>,
+        owner_ref: Arc<Mutex<RefreshOwner>>,
+        mut owner: tokio::sync::OwnedMutexGuard<RefreshOwner>,
         state: PathBuf,
     ) -> Result<Account, HttpError> {
         let verification_lease = if let Some(central) = self.shared_store() {
@@ -2015,7 +2027,7 @@ impl Broker {
             if self.read_only {
                 return Err(self.error(StatusCode::CONFLICT, "verification_requires_refresh"));
             }
-            // The imports guard was acquired before the new Owner guard.
+            // The imports guard was acquired before the new RefreshOwner guard.
             let inventory = relogin::identity_inventory(&owner.state, &self.key, &owner.home);
             let proof = if let Some(central) = self.shared_store() {
                 let identities = central.retained_identities().await.map_err(|_| {
@@ -2225,11 +2237,11 @@ impl Broker {
     }
 }
 
-pub(super) async fn recover_unhealthy_owners(broker: &Broker) {
+pub(super) async fn recover_unhealthy_owners(broker: &AccountServer) {
     recover_owners(broker, None).await;
 }
 
-async fn recover_owners(broker: &Broker, requested: Option<Arc<Mutex<Owner>>>) {
+async fn recover_owners(broker: &AccountServer, requested: Option<Arc<Mutex<RefreshOwner>>>) {
     let on_demand = requested.is_some();
     if broker.read_only
         || broker.stopping.load(Ordering::Acquire)
@@ -2374,8 +2386,8 @@ async fn recover_owners(broker: &Broker, requested: Option<Arc<Mutex<Owner>>>) {
         if !on_demand && owner.retry_started.is_none() {
             owner.retry_started = Some(owner.retry_clock_now());
         }
-        // Reacquire in the established imports -> Owner order. Never await the
-        // imports mutex while retaining an Owner guard.
+        // Reacquire in the established imports -> RefreshOwner order. Never await the
+        // imports mutex while retaining an RefreshOwner guard.
         drop(owner);
         let launched = {
             let imports = broker.imports.lock().await;
@@ -2561,7 +2573,7 @@ async fn recover_owners(broker: &Broker, requested: Option<Arc<Mutex<Owner>>>) {
                         .renew(lease, std::time::Duration::from_secs(120))
                         .await
                         .unwrap_or(false);
-                    match (lease_valid, Broker::owner_record(&owner)) {
+                    match (lease_valid, AccountServer::owner_record(&owner)) {
                         (true, Ok(record)) => match central.fenced_write(lease, &record).await {
                             Ok(written) => written,
                             Err(error) => {

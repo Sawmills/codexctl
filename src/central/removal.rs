@@ -1,6 +1,6 @@
 //! One owner for removal confirmation, process custody, tombstone and audit.
 use super::{
-    managed::{self, Broker, HttpError},
+    managed::{self, AccountServer, HttpError},
     relogin::shared::Caller,
     storage::{
         DashboardAudit, DashboardOperation, RemovalAction, RemovalResult, RemovalTarget,
@@ -20,7 +20,7 @@ pub(super) struct Request {
 }
 
 pub(super) async fn remove(
-    broker: &Broker,
+    broker: &AccountServer,
     caller: &Caller,
     request: Request,
 ) -> Result<(), HttpError> {
@@ -79,7 +79,11 @@ pub(super) async fn remove(
     Ok(())
 }
 
-async fn run(broker: &Broker, caller: &Caller, request: &Request) -> Result<(), &'static str> {
+async fn run(
+    broker: &AccountServer,
+    caller: &Caller,
+    request: &Request,
+) -> Result<(), &'static str> {
     let central = broker
         .central
         .as_ref()
@@ -195,7 +199,7 @@ pub(super) async fn stop_retained_runtime(home: &Path) -> anyhow::Result<()> {
 }
 
 pub(super) async fn view(
-    broker: &Broker,
+    broker: &AccountServer,
     caller: &Caller,
     alias: &str,
 ) -> Result<RemovalTarget, HttpError> {

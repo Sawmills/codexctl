@@ -122,7 +122,7 @@ fn select_least_loaded(accounts: &[Account], excluded: &[String]) -> Result<Stri
         .context("no available included account with rate-limit headroom")
 }
 
-pub fn select_codex_account() -> Result<String> {
+pub(crate) fn select_codex_account() -> Result<String> {
     let catalog = catalog()?.context("codex launch requires a connected account server")?;
     let mut accounts = catalog.accounts;
     let rates = recent_429_rates(accounts.iter().map(|account| account.alias.as_str()));
@@ -202,7 +202,7 @@ fn recent_429_report() -> Result<Value> {
 
 /// Find the next server account for a 429 recovery. This deliberately shares
 /// the fresh-launch ordering and never offers a reset as a recovery action.
-pub fn find_rate_limit_recovery_candidate(tried: &[String]) -> Result<Option<String>> {
+pub(crate) fn find_rate_limit_recovery_candidate(tried: &[String]) -> Result<Option<String>> {
     let Some(catalog) = catalog()? else {
         return Ok(None);
     };
@@ -286,7 +286,7 @@ pub(in crate::central) fn select_for_activation(
 }
 
 /// Resolve a model only when the CLI or configuration names it exactly.
-pub fn effective_model(args: &[String]) -> Result<Option<String>> {
+pub(crate) fn effective_model(args: &[String]) -> Result<Option<String>> {
     let paths = crate::config::default_paths()?;
     let path = paths.codex_home().join("config.toml");
     let doc = if path.try_exists()? {
@@ -384,14 +384,14 @@ fn capacity_plan(
     }
 }
 
-pub fn select_codex_account_for_model(args: &[String]) -> Result<String> {
+pub(crate) fn select_codex_account_for_model(args: &[String]) -> Result<String> {
     if effective_model(args)?.is_none() {
         return select_codex_account();
     }
     capacity_plan(args, None, &[])?.context("capacity policy: no available included account")
 }
 
-pub fn capacity_recovery_candidate(
+pub(crate) fn capacity_recovery_candidate(
     args: &[String],
     session: &str,
     tried: &[String],

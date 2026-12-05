@@ -22,6 +22,7 @@ trait CodexLoginRunner {
     /// answer arrives — and a guard against that window can only be tested by
     /// something that can act inside it. `pending` is the alias the question
     /// names, so a test can also check that it is the alias actually written.
+    #[cfg(test)]
     fn while_awaiting_approval(&mut self, pending: &str) {
         let _ = pending;
     }
@@ -40,7 +41,7 @@ impl CodexLoginRunner for CodexCliLoginRunner {
             .env("CODEX_HOME", codex_home);
         #[cfg(feature = "central-prototype")]
         let status = {
-            let operation = codexctl::central::native::local_operation(&config::default_paths()?)?;
+            let operation = crate::central::native::local_operation(&config::default_paths()?)?;
             operation.run_child(&mut command)?
         };
         #[cfg(not(feature = "central-prototype"))]
@@ -103,10 +104,10 @@ fn run_from_with_consent(
     // what checking here is meant to prevent.
     let label = label.map(store::validate_label).transpose()?.flatten();
     #[cfg(feature = "central-prototype")]
-    let operation = codexctl::central::native::local_operation(paths)?;
+    let operation = crate::central::native::local_operation(paths)?;
     // Refuse before the browser login: refusing after it would discard it.
     #[cfg(feature = "central-prototype")]
-    codexctl::central::native::refuse_app_auth(paths, "codexctl login")?;
+    crate::central::native::refuse_app_auth(paths, "codexctl login")?;
     // A retained transfer marker owns this alias even after disconnect. Refuse
     // before authentication can revoke the grant owned by the server.
     store::require_local_auth(&store::profile_dir(paths, alias)?.join("auth.json"))?;
@@ -193,6 +194,7 @@ fn run_from_with_consent(
                 // without a timeout, so a question left unanswered would stall
                 // every other codexctl process, not just this one.
                 drop(lock);
+                #[cfg(test)]
                 runner.while_awaiting_approval(&pending);
                 // Either way nothing is saved, and the login has already
                 // happened — so neither outcome is a success.
