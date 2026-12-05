@@ -1,12 +1,10 @@
-//! Device setup, account discovery, and explicit refresh-ownership migration.
+//! Machine setup, account discovery, and server-managed login operations.
 use super::{
     enrollment::{Challenge, Grant, Poll, Start},
-    managed::{Account, Import, RevokeDevice},
+    managed::{Account, RevokeDevice},
     native, transport, vault,
 };
-use crate::status_format::format_window_reset as reset_time;
-use crate::status_json::{self, AccountStatus, Source, State};
-use crate::{api, config, profile, store};
+use crate::{api, config, store};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,14 +13,22 @@ use std::{
     time::{Duration, Instant},
 };
 
-const RATE_LIMIT_SWITCH_THRESHOLD: f64 = 95.0;
+mod display;
+mod migration;
+mod selection;
 
-fn at_switch_threshold(account: &Account) -> bool {
-    [account.primary_used, account.secondary_used]
-        .into_iter()
-        .flatten()
-        .any(|used| used.is_finite() && used >= RATE_LIMIT_SWITCH_THRESHOLD)
-}
+#[cfg(test)]
+use display::{DisplayRow, reset_fields, status_columns, usage_cells};
+pub use display::{show, whoami};
+pub use migration::migrate;
+pub(super) use migration::{local_alias_matches, require_local_handoff};
+#[cfg(test)]
+use migration::{prepare_auth, retire_local_holders, same_seat};
+pub(super) use selection::select_for_activation;
+pub use selection::{
+    capacity_recovery_candidate, effective_model, find_rate_limit_recovery_candidate, select,
+    select_codex_account, select_codex_account_for_model, select_for_codex,
+};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -212,6 +218,238 @@ fn clear_receipt_for(directory: &Path, lock_name: &str, alias: &str, id: &str) -
     Ok(())
 }
 
+struct ServerLoginSession<'a> {
+    connection: &'a Connection,
+    directory: PathBuf,
+    lock_name: String,
+    path: PathBuf,
+    alias: &'a str,
+    is_add: bool,
+    label: Option<String>,
+}
+
+impl<'a> ServerLoginSession<'a> {
+    fn endpoint(&self) -> &'static str {
+        if self.is_add {
+            "/v1/accounts/login"
+        } else {
+            "/v1/relogin"
+        }
+    }
+
+    fn persist_receipt(&self, id: &str) -> Result<()> {
+        let mut receipt = json!({
+            "server": self.connection.server,
+            "userId": self.connection.user_id,
+            "alias": self.alias,
+            "id": id
+        });
+        if self.is_add {
+            receipt["kind"] = json!("add");
+            receipt["label"] = json!(self.label);
+        }
+        store::atomic_write(&self.path, &serde_json::to_vec(&receipt)?)
+    }
+
+    fn post_operation(&self, operation: &str, id: &str) -> Result<Value> {
+        require_current_connection(self.connection)?;
+        let http = transport::blocking()?;
+        let mut body = json!({"alias": self.alias, "id": id});
+        if self.is_add {
+            body["label"] = json!(self.label);
+        }
+        let response = http
+            .post(format!(
+                "{}{}/{operation}",
+                self.connection.server.trim_end_matches('/'),
+                self.endpoint()
+            ))
+            .bearer_auth(secret(self.connection)?)
+            .json(&body)
+            .send()?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let reason = response
+                .json::<Value>()
+                .ok()
+                .and_then(|v| v["error"].as_str().map(str::to_owned));
+            // These refusals prove the server never published this add
+            // operation, so its receipt must not block later commands.
+            // A known id is answered before these checks, so each one proves
+            // this id was never published. Shared mode refuses every add
+            // request before it looks up an id, so its 503 proves nothing and
+            // the receipt stays for a retry after the server returns to file mode.
+            let shared_mode = status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                && reason.as_deref() == Some("account_login_unavailable");
+            let unpublished = match operation {
+                "start" => matches!(
+                    reason.as_deref(),
+                    Some("alias_exists" | "login_belongs_to_another_device")
+                ),
+                _ => reason.as_deref() == Some("relogin_not_found"),
+            };
+            if self.is_add && unpublished && !id.is_empty() {
+                clear_receipt_for(&self.directory, &self.lock_name, self.alias, id)?;
+            }
+            let alias = self.alias;
+            match reason.as_deref() {
+                Some("account_login_unavailable") if shared_mode => bail!(
+                    "the server cannot add accounts while it runs in shared mode; the pending login for {alias} is kept, rerun codexctl login {alias} after the server returns to file mode"
+                ),
+                Some("account_login_unavailable") => bail!(
+                    "the server cannot start a login now; the operation is retained, rerun codexctl login {alias} later"
+                ),
+                Some("alias_exists") => {
+                    bail!("server account {alias} already exists; run codexctl login {alias} again")
+                }
+                Some("login_belongs_to_another_device") => bail!(
+                    "another machine has a pending login for {alias}; finish or cancel it there"
+                ),
+                _ => bail!(
+                    "server login request rejected (HTTP {status}); the operation is retained, rerun codexctl login {alias}"
+                ),
+            }
+        }
+        let value: Value = response.json()?;
+        require_current_connection(self.connection)?;
+        if value["userId"] != self.connection.user_id
+            || !value["alias"]
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case(self.alias))
+        {
+            bail!("server login identity changed");
+        }
+        let response_id = value["id"]
+            .as_str()
+            .context("missing server login operation")?;
+        if response_id.len() != 64
+            || !response_id
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        {
+            bail!("invalid server login operation");
+        }
+        Ok(value)
+    }
+
+    fn poll_until_done(
+        &self,
+        mut status: Value,
+        id: &str,
+        no_browser: bool,
+        cancel: bool,
+    ) -> Result<bool> {
+        let alias = self.alias;
+        let clear_receipt = || clear_receipt_for(&self.directory, &self.lock_name, alias, id);
+        let started = Instant::now();
+        let mut displayed = false;
+        loop {
+            match status["status"].as_str() {
+                Some("verifying") if status["error"].is_string() => {
+                    if self.is_add {
+                        bail!(
+                            "server could not finish verifying the new account; the operation is retained. Rerun codexctl login {alias} to retry, or add --cancel and sign in again"
+                        );
+                    }
+                    bail!(
+                        "server could not finish credential verification; the operation is retained. Retry codexctl login {alias}"
+                    );
+                }
+                Some("completed") => {
+                    clear_receipt()?;
+                    match (self.is_add, status["landedAlias"].as_str()) {
+                        (true, Some(landed)) => println!(
+                            "This OpenAI account is already server account {landed}. Its login was renewed; no new account was added."
+                        ),
+                        (true, None) => {
+                            println!(
+                                "Server account added for {alias}. Run codexctl use {alias} to activate it."
+                            );
+                            if let Err(error) = catalog() {
+                                eprintln!("warning: account catalog refresh failed: {error:#}");
+                            }
+                        }
+                        _ => println!(
+                            "Server login renewed for {alias}. Connected machines can keep using this account."
+                        ),
+                    }
+                    return Ok(true);
+                }
+                Some("failed" | "canceled" | "expired") => {
+                    clear_receipt()?;
+                    let reason = match status["error"].as_str() {
+                        Some("login_expired_requires_recovery") => {
+                            "server login expired; the account server retains unresolved login evidence"
+                        }
+                        _ if status["status"] == "expired" => "server login expired",
+                        Some("wrong_account") => {
+                            "OpenAI returned a different account; its grant is retained on the server"
+                        }
+                        Some("login_stopped_account_requires_relogin") => {
+                            "login stopped; the account requires a new login"
+                        }
+                        Some("login_canceled") => "login canceled; no account was added",
+                        Some("account_import_retained") => {
+                            "login canceled; the server keeps this account unverified"
+                        }
+                        Some("account_already_owned") => {
+                            "this OpenAI account belongs to another company user; no account was added"
+                        }
+                        Some("alias_identity_conflict") => {
+                            "this OpenAI login conflicts with a retained server account; no account was added"
+                        }
+                        Some("landed_renewal_failed") => {
+                            let landed = status["landedAlias"]
+                                .as_str()
+                                .unwrap_or("the existing account");
+                            bail!(
+                                "this OpenAI account is already server account {landed}, and its renewal did not verify. Run codexctl login {landed} to retry"
+                            );
+                        }
+                        Some("relogin_reserved") => {
+                            "another login operation reserves this OpenAI account; no account was added"
+                        }
+                        _ if self.is_add => "server login failed; no account was added",
+                        _ => "server login failed; the account remains unavailable",
+                    };
+                    bail!("{reason}. Retry with codexctl login {alias}");
+                }
+                Some("starting" | "verifying" | "pending") => {}
+                _ => bail!("unsupported server login state; operation retained"),
+            }
+            if !cancel && !displayed && status["status"] == "pending" {
+                if status["verificationUrl"] != "https://auth.openai.com/codex/device" {
+                    bail!("unsupported OpenAI login URL");
+                }
+                let code = status["userCode"]
+                    .as_str()
+                    .context("missing OpenAI login code")?;
+                if code.is_empty()
+                    || code.len() > 128
+                    || !code.bytes().all(|c| c.is_ascii_graphic())
+                {
+                    bail!("invalid OpenAI login code");
+                }
+                println!("Open https://auth.openai.com/codex/device and enter: {code}");
+                if !no_browser {
+                    browser("https://auth.openai.com/codex/device")?;
+                }
+                displayed = true;
+            }
+            if started.elapsed() > Duration::from_secs(960) {
+                bail!(
+                    "login status timed out; rerun codexctl login {alias} to resume, or add --cancel"
+                );
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            status = self.post_operation("status", id)?;
+            if status["id"] != id {
+                bail!("server login operation changed");
+            }
+        }
+    }
+}
+
 /// Run one server-managed login operation. `add` carries the requested label
 /// for a new account and is `None` for renewal of an existing alias.
 fn server_login(
@@ -249,7 +487,7 @@ fn server_login(
         store::sync_directory(&directory)?;
         saved = None;
     }
-    let mut id = if let Some(saved) = saved {
+    let id = if let Some(saved) = saved {
         if saved["server"] != connection.server
             || saved["userId"] != connection.user_id
             || !saved["alias"]
@@ -281,109 +519,25 @@ fn server_login(
     } else {
         vault::digest(&super::enrollment::random_bytes())
     };
-    let endpoint = if add.is_some() {
-        "/v1/accounts/login"
-    } else {
-        "/v1/relogin"
+    let session = ServerLoginSession {
+        connection,
+        directory,
+        lock_name,
+        path,
+        alias,
+        is_add: add.is_some(),
+        label,
     };
-    let persist = |id: &str| {
-        let mut receipt = json!({
-            "server":connection.server,"userId":connection.user_id,"alias":alias,"id":id
-        });
-        if add.is_some() {
-            receipt["kind"] = json!("add");
-            receipt["label"] = json!(label);
-        }
-        store::atomic_write(&path, &serde_json::to_vec(&receipt)?)
-    };
-    let call = |operation: &str, id: &str| -> Result<Value> {
-        require_current_connection(connection)?;
-        let http = transport::blocking()?;
-        let mut body = json!({"alias":alias,"id":id});
-        if add.is_some() {
-            body["label"] = json!(label);
-        }
-        let response = http
-            .post(format!(
-                "{}{endpoint}/{operation}",
-                connection.server.trim_end_matches('/')
-            ))
-            .bearer_auth(secret(connection)?)
-            .json(&body)
-            .send()?;
-        if !response.status().is_success() {
-            let status = response.status();
-            let reason = response
-                .json::<Value>()
-                .ok()
-                .and_then(|v| v["error"].as_str().map(str::to_owned));
-            // These refusals prove the server never published this add
-            // operation, so its receipt must not block later commands.
-            // A known id is answered before these checks, so each one proves
-            // this id was never published. Shared mode refuses every add
-            // request before it looks up an id, so its 503 proves nothing and
-            // the receipt stays for a retry after the server returns to file mode.
-            let shared_mode = status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                && reason.as_deref() == Some("account_login_unavailable");
-            let unpublished = match operation {
-                "start" => matches!(
-                    reason.as_deref(),
-                    Some("alias_exists" | "login_belongs_to_another_device")
-                ),
-                _ => reason.as_deref() == Some("relogin_not_found"),
-            };
-            if add.is_some() && unpublished && !id.is_empty() {
-                clear_receipt_for(&directory, &lock_name, alias, id)?;
-            }
-            match reason.as_deref() {
-                Some("account_login_unavailable") if shared_mode => bail!(
-                    "the server cannot add accounts while it runs in shared mode; the pending login for {alias} is kept, rerun codexctl login {alias} after the server returns to file mode"
-                ),
-                Some("account_login_unavailable") => bail!(
-                    "the server cannot start a login now; the operation is retained, rerun codexctl login {alias} later"
-                ),
-                Some("alias_exists") => {
-                    bail!("server account {alias} already exists; run codexctl login {alias} again")
-                }
-                Some("login_belongs_to_another_device") => bail!(
-                    "another machine has a pending login for {alias}; finish or cancel it there"
-                ),
-                _ => bail!(
-                    "server login request rejected (HTTP {status}); the operation is retained, rerun codexctl login {alias}"
-                ),
-            }
-        }
-        let value: Value = response.json()?;
-        require_current_connection(connection)?;
-        if value["userId"] != connection.user_id
-            || !value["alias"]
-                .as_str()
-                .is_some_and(|value| value.eq_ignore_ascii_case(alias))
-        {
-            bail!("server login identity changed");
-        }
-        let response_id = value["id"]
-            .as_str()
-            .context("missing server login operation")?;
-        if response_id.len() != 64
-            || !response_id
-                .bytes()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-        {
-            bail!("invalid server login operation");
-        }
-        Ok(value)
-    };
-    let had_receipt = path.try_exists()?;
+    let had_receipt = session.path.try_exists()?;
     if !cancel {
-        persist(&id)?;
+        session.persist_receipt(&id)?;
     }
     drop(receipt_lock);
     let requested_id = id.clone();
     let mut status = if cancel {
-        call("status", if had_receipt { &id } else { "" })?
+        session.post_operation("status", if had_receipt { &id } else { "" })?
     } else {
-        if add.is_some() {
+        if session.is_add {
             println!(
                 "Adding server account {alias}. Sign in to the OpenAI account and workspace to add."
             );
@@ -393,129 +547,26 @@ fn server_login(
             );
             println!("Approving a different account can invalidate its previous OpenAI login.");
         }
-        call("start", &id)?
+        session.post_operation("start", &id)?
     };
-    id = status["id"]
+    let id = status["id"]
         .as_str()
         .context("missing login operation")?
-        .into();
+        .to_owned();
     {
-        let _lock = vault::registry_lock(&directory, &lock_name)?;
+        let _lock = vault::registry_lock(&session.directory, &session.lock_name)?;
         let saved = login_receipt(alias)?;
         if saved
             .as_ref()
             .is_none_or(|value| value["id"] == requested_id)
         {
-            persist(&id)?;
+            session.persist_receipt(&id)?;
         }
     }
     if cancel {
-        status = call("cancel", &id)?;
+        status = session.post_operation("cancel", &id)?;
     }
-    let clear_receipt = || clear_receipt_for(&directory, &lock_name, alias, &id);
-    let started = std::time::Instant::now();
-    let mut displayed = false;
-    loop {
-        match status["status"].as_str() {
-            Some("verifying") if status["error"].is_string() => {
-                if add.is_some() {
-                    bail!(
-                        "server could not finish verifying the new account; the operation is retained. Rerun codexctl login {alias} to retry, or add --cancel and sign in again"
-                    );
-                }
-                bail!(
-                    "server could not finish credential verification; the operation is retained. Retry codexctl login {alias}"
-                );
-            }
-            Some("completed") => {
-                clear_receipt()?;
-                match (add.is_some(), status["landedAlias"].as_str()) {
-                    (true, Some(landed)) => println!(
-                        "This OpenAI account is already server account {landed}. Its login was renewed; no new account was added."
-                    ),
-                    (true, None) => {
-                        println!(
-                            "Server account added for {alias}. Run codexctl use {alias} to activate it."
-                        );
-                        if let Err(error) = catalog() {
-                            eprintln!("warning: account catalog refresh failed: {error:#}");
-                        }
-                    }
-                    _ => println!(
-                        "Server login renewed for {alias}. Connected machines can keep using this account."
-                    ),
-                }
-                return Ok(true);
-            }
-            Some("failed" | "canceled" | "expired") => {
-                clear_receipt()?;
-                let reason = match status["error"].as_str() {
-                    Some("login_expired_requires_recovery") => {
-                        "server login expired; the account server retains unresolved login evidence"
-                    }
-                    _ if status["status"] == "expired" => "server login expired",
-                    Some("wrong_account") => {
-                        "OpenAI returned a different account; its grant is retained on the server"
-                    }
-                    Some("login_stopped_account_requires_relogin") => {
-                        "login stopped; the account requires a new login"
-                    }
-                    Some("login_canceled") => "login canceled; no account was added",
-                    Some("account_import_retained") => {
-                        "login canceled; the server keeps this account unverified"
-                    }
-                    Some("account_already_owned") => {
-                        "this OpenAI account belongs to another company user; no account was added"
-                    }
-                    Some("alias_identity_conflict") => {
-                        "this OpenAI login conflicts with a retained server account; no account was added"
-                    }
-                    Some("landed_renewal_failed") => {
-                        let landed = status["landedAlias"]
-                            .as_str()
-                            .unwrap_or("the existing account");
-                        bail!(
-                            "this OpenAI account is already server account {landed}, and its renewal did not verify. Run codexctl login {landed} to retry"
-                        );
-                    }
-                    Some("relogin_reserved") => {
-                        "another login operation reserves this OpenAI account; no account was added"
-                    }
-                    _ if add.is_some() => "server login failed; no account was added",
-                    _ => "server login failed; the account remains unavailable",
-                };
-                bail!("{reason}. Retry with codexctl login {alias}");
-            }
-            Some("starting" | "verifying" | "pending") => {}
-            _ => bail!("unsupported server login state; operation retained"),
-        }
-        if !cancel && !displayed && status["status"] == "pending" {
-            if status["verificationUrl"] != "https://auth.openai.com/codex/device" {
-                bail!("unsupported OpenAI login URL");
-            }
-            let code = status["userCode"]
-                .as_str()
-                .context("missing OpenAI login code")?;
-            if code.is_empty() || code.len() > 128 || !code.bytes().all(|c| c.is_ascii_graphic()) {
-                bail!("invalid OpenAI login code");
-            }
-            println!("Open https://auth.openai.com/codex/device and enter: {code}");
-            if !no_browser {
-                browser("https://auth.openai.com/codex/device")?;
-            }
-            displayed = true;
-        }
-        if started.elapsed() > Duration::from_secs(960) {
-            bail!(
-                "login status timed out; rerun codexctl login {alias} to resume, or add --cancel"
-            );
-        }
-        std::thread::sleep(Duration::from_secs(1));
-        status = call("status", &id)?;
-        if status["id"] != id {
-            bail!("server login operation changed");
-        }
-    }
+    session.poll_until_done(status, &id, no_browser, cancel)
 }
 
 /// Rename one of this user's server accounts. The account, its credentials
@@ -1002,374 +1053,6 @@ fn catalog_with_timeout(timeout: Option<Duration>) -> Result<Option<Catalog>> {
     }))
 }
 // Display rows never enter the server catalog used by selection or recovery.
-struct DisplayRow {
-    cells: Vec<String>,
-    billing: api::BillingClass,
-    account: AccountStatus,
-    resets_redeemable: bool,
-}
-
-fn usage_cells(usage: &api::RateLimitResponse) -> Vec<String> {
-    let limits = usage.rate_limit.as_ref();
-    vec![
-        percentage(
-            limits
-                .and_then(api::RateLimit::short_window)
-                .map(|w| w.used_percent),
-        ),
-        percentage(
-            limits
-                .and_then(api::RateLimit::long_window)
-                .map(|w| w.used_percent),
-        ),
-        reset_time(
-            limits
-                .and_then(api::RateLimit::long_window)
-                .and_then(api::RateLimitWindow::reset_timestamp),
-        ),
-        crate::status_json::format_credits(usage.credits.as_ref()),
-    ]
-}
-
-fn percentage(value: Option<f64>) -> String {
-    value.map_or("-".into(), |n| format!("{n:.0}%"))
-}
-
-fn reset_fields(
-    inventory: Option<&super::resets::Inventory>,
-    alias: &str,
-) -> (Option<i64>, Option<i64>, Option<i64>) {
-    let Some(super::resets::Account {
-        outcome:
-            super::resets::Outcome::Read {
-                available,
-                applicable,
-                credits,
-            },
-        ..
-    }) = inventory.and_then(|inventory| {
-        inventory
-            .accounts
-            .iter()
-            .find(|entry| entry.alias.eq_ignore_ascii_case(alias))
-    })
-    else {
-        return (None, None, None);
-    };
-    (
-        Some(*available),
-        Some(*applicable),
-        credits
-            .iter()
-            .filter(|credit| credit.is_available())
-            .filter_map(api::ResetCredit::expires_at_timestamp)
-            .min(),
-    )
-}
-
-async fn local_display_rows(
-    profiles: &[profile::Profile],
-    paths: &config::Paths,
-    active: Option<&str>,
-) -> Result<Vec<DisplayRow>> {
-    let client = api::http_client()?;
-    futures::future::try_join_all(profiles.iter().map(|p| {
-        let client = &client;
-        async move {
-            // A pending migration also fences local credentials. Never query a
-            // retired copy or infer migration from an alias shared with the server.
-            if p.dir.join(".central-transfer.json").try_exists()? {
-                return Ok(None);
-            }
-            let mut row = DisplayRow {
-                cells: vec![
-                    p.meta.alias.clone(),
-                    p.meta.label.clone().unwrap_or_else(|| "-".into()),
-                    p.meta.plan.clone().unwrap_or_else(|| "-".into()),
-                ],
-                billing: api::BillingClass::Unknown,
-                account: AccountStatus::local(&p.meta, false),
-                resets_redeemable: false,
-            };
-            let auth_path = profile::auth_json_path_for_profile_from(paths, p, active);
-            let usage = match api::read_auth_json(&auth_path) {
-                Ok(auth) => {
-                    api::fetch_usage_async(client, &auth.access_token, auth.account_id.as_deref())
-                        .await
-                        .map_err(|_| "usage unavailable")
-                }
-                Err(_) => Err("credentials unavailable"),
-            };
-            crate::statusline::record_local(paths, &p.meta, usage.as_ref().ok());
-            match usage {
-                Ok(usage) => {
-                    row.account.set_usage(&usage);
-                    // Local status groups unknown billing with rate-limited
-                    // results for display; selection still uses the catalog.
-                    row.billing = match usage.billing_class() {
-                        api::BillingClass::UsageBased => api::BillingClass::UsageBased,
-                        _ => api::BillingClass::RateLimited,
-                    };
-                    if let Some(plan) = &usage.plan_type {
-                        row.cells[2] = plan.clone();
-                    }
-                    let mut cells = usage_cells(&usage);
-                    cells.insert(3, "-".into());
-                    row.cells.extend(cells);
-                    row.cells.extend(["local".into(), "-".into()]);
-                }
-                Err(reason) => {
-                    row.account.error = Some(reason.into());
-                    // Match the local status command's error grouping. This is
-                    // display metadata, never permission to select or bill.
-                    row.billing = if p
-                        .meta
-                        .plan
-                        .as_deref()
-                        .is_some_and(|plan| plan.contains("usage_based"))
-                    {
-                        api::BillingClass::UsageBased
-                    } else {
-                        api::BillingClass::RateLimited
-                    };
-                    row.cells.extend([
-                        "-".into(),
-                        "-".into(),
-                        "-".into(),
-                        "-".into(),
-                        "-".into(),
-                        "local".into(),
-                        reason.into(),
-                    ]);
-                }
-            }
-            Ok(Some(row))
-        }
-    }))
-    .await
-    .map(|rows| rows.into_iter().flatten().collect())
-}
-
-pub fn show(status: bool, filter: Option<api::BillingClass>, json: bool) -> Result<bool> {
-    let Some(catalog) = catalog()? else {
-        return Ok(false);
-    };
-    let accounts = catalog.accounts;
-    let paths = config::default_paths()?;
-    let profiles = profile::list_profiles_from(&paths)?;
-    let local_active = profile::get_active_from(&paths)?;
-    let mut rows = tokio::runtime::Runtime::new()?.block_on(local_display_rows(
-        &profiles,
-        &paths,
-        local_active.as_deref(),
-    ))?;
-    // One inventory response covers every server account. Reuse it for status
-    // instead of issuing a reset-credit request per row.
-    let reset_inventory = status.then(|| resets().ok().flatten()).flatten();
-    let show_usage = status || !rows.is_empty();
-    let active = native::active_alias()?;
-    for account in &accounts {
-        // Summary columns do not prove window durations on an older server.
-        let usage = (account.available && !account.usage_stale && account.usage_error.is_none())
-            .then(|| account.statusline_usage.clone())
-            .flatten();
-        crate::statusline::record(
-            &paths,
-            crate::statusline::Selection {
-                alias: account.alias.clone(),
-                source: crate::statusline::Source::Server {
-                    server: catalog.connection.server.clone(),
-                    user_id: Some(account.user_id.clone()),
-                    account_id: account.account_id.clone(),
-                },
-            },
-            account.label.as_deref(),
-            usage,
-        );
-    }
-    let mut server_rows: Vec<_> = accounts
-        .iter()
-        .map(|account| {
-            let (resets_banked, resets_redeemable, resets_next_expiry) =
-                reset_fields(reset_inventory.as_ref(), &account.alias);
-            let reset_cell = match (resets_banked, resets_redeemable) {
-                (Some(banked), Some(redeemable)) if banked > 0 => format!("{banked}/{redeemable}"),
-                _ => "-".into(),
-            };
-            let is_active = active.as_deref() == Some(&account.alias);
-            let state = if !account.available {
-                "unavailable"
-            } else if is_active {
-                "active"
-            } else {
-                "server"
-            };
-            DisplayRow {
-                cells: vec![
-                    display_alias(&account.alias, is_active),
-                    account.label.clone().unwrap_or_else(|| "-".into()),
-                    account.plan.clone().unwrap_or_else(|| "-".into()),
-                    percentage(account.primary_used),
-                    percentage(account.secondary_used),
-                    reset_time(account.resets_at),
-                    reset_cell,
-                    crate::status_json::format_credits(account.credits.as_ref()),
-                    state.into(),
-                    if account.usage_stale {
-                        match account.usage_age_seconds {
-                            Some(age) => format!(
-                                "usage stale ({age}s): {}",
-                                account.usage_error.as_deref().unwrap_or("refresh pending")
-                            ),
-                            None => format!(
-                                "usage unknown: {}",
-                                account.usage_error.as_deref().unwrap_or("not fetched")
-                            ),
-                        }
-                    } else {
-                        "-".into()
-                    },
-                ],
-                billing: account.billing_class,
-                account: AccountStatus {
-                    alias: account.alias.clone(),
-                    label: account.label.clone(),
-                    plan: account.plan.clone(),
-                    source: Source::Server,
-                    state: if !account.available {
-                        State::Unavailable
-                    } else if is_active {
-                        State::Active
-                    } else {
-                        State::Server
-                    },
-                    primary_used_percent: account.primary_used,
-                    secondary_used_percent: account.secondary_used,
-                    pace_points: None,
-                    elapsed_percent: None,
-                    primary_window_seconds: account.primary_window_seconds,
-                    secondary_window_seconds: account.secondary_window_seconds,
-                    primary_resets_at: status_json::timestamp(account.primary_resets_at),
-                    secondary_resets_at: status_json::timestamp(account.resets_at),
-                    resets_at: status_json::timestamp(account.resets_at),
-                    billing_class: account.billing_class,
-                    credits: account.credits.clone(),
-                    error: if !account.available {
-                        Some("account unavailable".into())
-                    } else if account.usage_stale {
-                        Some(
-                            account
-                                .usage_error
-                                .clone()
-                                .unwrap_or_else(|| "usage stale".into()),
-                        )
-                    } else {
-                        None
-                    },
-                    usage_age_seconds: account.usage_age_seconds,
-                    usage_stale: Some(account.usage_stale),
-                    resets_banked,
-                    resets_redeemable,
-                    resets_next_expiry: status_json::timestamp(resets_next_expiry),
-                },
-                resets_redeemable: resets_redeemable.is_some_and(|count| count > 0),
-            }
-        })
-        .collect();
-    server_rows.append(&mut rows);
-    server_rows.retain(|row| filter.is_none_or(|f| row.billing == f));
-    let now = chrono::Utc::now().timestamp();
-    for row in &mut server_rows {
-        row.account.set_pace_at(now);
-        row.cells
-            .push(crate::status_format::pace_cell(row.account.pace_points).content());
-    }
-    if json {
-        let accounts: Vec<_> = server_rows.into_iter().map(|row| row.account).collect();
-        status_json::print(&accounts)?;
-        return Ok(true);
-    }
-    if !server_rows.is_empty() {
-        let headers = [
-            "Account",
-            "Label",
-            "Plan",
-            "Short used",
-            "Long used",
-            "Window resets",
-            "Resets",
-            "Credits",
-            "State",
-            "Error",
-            "Pace",
-        ];
-        let columns = status_columns(&server_rows, show_usage);
-        let mut table = comfy_table::Table::new();
-        table.load_preset(comfy_table::presets::UTF8_FULL_CONDENSED);
-        table.set_header(columns.iter().map(|&i| headers[i]));
-        for row in &server_rows {
-            table.add_row(columns.iter().map(|&i| {
-                let value = row.cells[i]
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(160)
-                    .collect::<String>();
-                let cell = comfy_table::Cell::new(value);
-                if i == 10 {
-                    crate::status_format::pace_cell(row.account.pace_points)
-                } else if i == 6 && row.resets_redeemable {
-                    cell.fg(comfy_table::Color::Green)
-                } else {
-                    cell
-                }
-            }));
-        }
-        if let Some(index) = columns.iter().position(|&index| index == 10) {
-            let mut row = vec![comfy_table::Cell::new(""); columns.len()];
-            row[0] = comfy_table::Cell::new("Fleet");
-            row[index] = crate::status_format::pace_cell(crate::status_pace::fleet_points(
-                server_rows.iter().map(|row| row.account.pace_points),
-            ));
-            table.add_row(row);
-        }
-        println!("{table}");
-    } else if !accounts.is_empty() {
-        println!("no matching accounts found.");
-    }
-    if accounts.is_empty() {
-        println!("No server accounts yet. Run codexctl migrate --all on your source machine.");
-    }
-    Ok(true)
-}
-
-fn status_columns(rows: &[DisplayRow], show_usage: bool) -> Vec<usize> {
-    (0..11)
-        .filter(|&i| {
-            (show_usage || (!(3..=7).contains(&i) && i != 10))
-                && (i == 0
-                    || i == 8
-                    || rows
-                        .iter()
-                        .any(|row| !row.cells[i].trim().is_empty() && row.cells[i] != "-"))
-        })
-        .collect()
-}
-
-fn display_alias(alias: &str, is_active: bool) -> String {
-    if is_active {
-        format!("* {alias}")
-    } else {
-        alias.to_owned()
-    }
-}
-
-pub fn whoami() -> Result<bool> {
-    let Some(alias) = native::active_alias()? else {
-        return Ok(false);
-    };
-    println!("{alias} [server]");
-    Ok(true)
-}
 pub fn devices(revoke: Option<&str>) -> Result<()> {
     let connection = connection()?.context("not connected to an account server")?;
     if let Some(id) = revoke {
@@ -1445,731 +1128,11 @@ pub fn disconnect(forget: bool) -> Result<()> {
     println!("Disconnected from the remote provider.");
     Ok(())
 }
-#[derive(Serialize, Deserialize)]
-struct Transfer {
-    server: String,
-    user_id: String,
-    alias: String,
-    account_id: String,
-    confirmed: bool,
-}
-
-pub fn migrate(all: bool, exclusive_owner: bool) -> Result<()> {
-    if !all || !exclusive_owner {
-        bail!(
-            "migration requires --all --exclusive-owner; first stop every Codex session and login owner using these accounts on all machines"
-        );
-    }
-    if std::env::var_os("CODEX_HOME").is_some()
-        || std::env::var_os("CODEXCTL_PINNED_ALIAS").is_some()
-    {
-        bail!("migration requires the normal unpinned home");
-    }
-    let paths = config::default_paths()?;
-    let _mode = native::exclusive_mode(&paths)?;
-    if crate::daemon::running_pid(&paths.codex_home()).is_some() {
-        bail!("finish Codex sessions and stop the Codex daemon before migration");
-    }
-    require_stopped_owners(&paths)?;
-    let connection = connection()?.context("run codexctl connect first")?;
-    connection.token_file.file()?;
-    // Reject an unsafe persisted origin before any credential is retired.
-    transport::origin(&connection.server)?;
-    let _store = store::lock(&paths)?;
-    let profiles = profile::list_profiles_from(&paths)?;
-    if profiles.is_empty() {
-        bail!("no local profiles to migrate");
-    }
-    // Validate every source before changing ownership for the first account.
-    let prepared = profiles
-        .iter()
-        .map(|p| prepare_auth(&paths, p))
-        .collect::<Result<Vec<_>>>()?;
-    let mut seats = std::collections::HashSet::new();
-    for auth in &prepared {
-        if !seats.insert((
-            vault::account(auth)?,
-            api::token_subject(vault::token(auth)?),
-        )) {
-            bail!(
-                "local aliases share an account; select one alias for that account before migration"
-            );
-        }
-    }
-    for (p, auth) in profiles.into_iter().zip(prepared) {
-        vault::validate_auth(&auth)?;
-        let marker = p.dir.join(".central-transfer.json");
-        let mut transfer = Transfer {
-            server: connection.server.clone(),
-            user_id: connection.user_id.clone(),
-            alias: p.meta.alias.clone(),
-            account_id: vault::account(&auth)?,
-            confirmed: false,
-        };
-        if marker.try_exists()? {
-            let prior: Transfer = serde_json::from_slice(&vault::private_read(&marker)?)?;
-            if prior.server != transfer.server
-                || prior.user_id != transfer.user_id
-                || prior.alias != transfer.alias
-                || prior.account_id != transfer.account_id
-            {
-                bail!("profile already transferred to another server or user");
-            }
-            transfer.confirmed = prior.confirmed;
-        }
-        // Fence local refresh before sending credentials. Uncertain HTTP completion stays fenced.
-        store::atomic_write(
-            &p.dir.join(".central-source.json"),
-            &serde_json::to_vec(&auth)?,
-        )?;
-        store::atomic_write(&marker, &serde_json::to_vec(&transfer)?)?;
-        retire_local_holders(&paths, &p, &auth)?;
-        let input = Import {
-            alias: p.meta.alias.clone(),
-            label: p.meta.label.clone(),
-            auth,
-        };
-        let result: Account = check(
-            transport::blocking()?
-                .post(format!("{}/v1/accounts", connection.server))
-                .bearer_auth(secret(&connection)?)
-                .json(&input)
-                .send()
-                .context("migration completion unknown; rerun the same migration to reconcile")?,
-        )?
-        .json()?;
-        if result.user_id != transfer.user_id
-            || result.account_id != transfer.account_id
-            || !result.available
-        {
-            bail!("server has not verified this account; local refresh remains fenced");
-        }
-        transfer.confirmed = true;
-        store::atomic_write(&marker, &serde_json::to_vec(&transfer)?)?;
-        let _lock = vault::lock(&root()?, "native.lock")?;
-        require_current_connection(&connection)?;
-        native::sync_account(&connection, &result)?;
-        println!("Transferred {}", p.meta.alias);
-    }
-    {
-        let _lock = native::native_lock(&root()?)?;
-        if !native::repair_sessions_if_active(native::SessionProviderAction::Rewrite)
-            .context("accounts transferred; session repair failed; resolve the reported cause and retry codexctl session-provider rewrite")? {
-            println!("Session providers: deferred until codexctl use activates a server account.");
-        }
-    }
-    println!(
-        "Migration complete. Run codexctl use, then codexctl codex. Resume old sessions with codexctl codex resume <session-id>. Keep other machines from refreshing their old credential copies."
-    );
-    Ok(())
-}
-
-/// Owned accounts rank first; a borrowed account enters below the borrower backoff.
-pub fn select(accounts: &[Account]) -> Result<String> {
-    super::loans::owned_then_borrowed(accounts, select_included)
-}
-
-fn select_included(accounts: &[Account]) -> Result<String> {
-    let most = std::env::var("CODEXCTL_SELECT").ok().is_some_and(|v| {
-        matches!(
-            v.to_ascii_lowercase().as_str(),
-            "most-available" | "most_available" | "headroom" | "legacy" | "off" | "false"
-        )
-    });
-    let score = |a: &Account| a.usage_score.unwrap_or(f64::MAX);
-    let eligible: Vec<_> = accounts
-        .iter()
-        .filter(|a| {
-            a.available
-                && !a.usage_stale
-                && a.billing_class == api::BillingClass::RateLimited
-                && (a.primary_used.is_some() || a.secondary_used.is_some())
-        })
-        .collect();
-    // Rate-limited accounts are the no-bill class. Keep it ahead of accounts
-    // that need credit billing, and avoid moving to a nearly exhausted seat
-    // while another rate-limited seat still has headroom.
-    let has_below_switch_threshold = eligible.iter().any(|a| !at_switch_threshold(a));
-    eligible
-        .into_iter()
-        .filter(|a| !has_below_switch_threshold || !at_switch_threshold(a))
-        .min_by(|a,b|{
-        let by_score=score(a).total_cmp(&score(b));
-        let exhausted_a=score(a)>=500.0;let exhausted_b=score(b)>=500.0;
-        exhausted_a.cmp(&exhausted_b).then_with(||if most||exhausted_a{by_score}else{a.resets_at.unwrap_or(i64::MAX).cmp(&b.resets_at.unwrap_or(i64::MAX)).then(by_score)})
-    }).map(|a|a.alias.clone()).context("no available account with verified included usage; select an alias explicitly to approve credit billing")
-}
-
-/// Select an included account for a fresh `codexctl codex` launch.
-///
-/// Launches spread across the accounts that the server says are currently in
-/// use. Usage-based accounts and exhausted windows never enter this list.
-pub fn select_for_codex(accounts: &[Account]) -> Result<String> {
-    select_for_codex_excluding(accounts, &[])
-}
-
-fn select_for_codex_excluding(accounts: &[Account], excluded: &[String]) -> Result<String> {
-    super::loans::owned_then_borrowed(accounts, |accounts| select_least_loaded(accounts, excluded))
-}
-
-fn select_least_loaded(accounts: &[Account], excluded: &[String]) -> Result<String> {
-    accounts
-        .iter()
-        .filter(|account| {
-            !excluded
-                .iter()
-                .any(|alias| alias.eq_ignore_ascii_case(&account.alias))
-                && account.available
-                && account.live_sessions.is_some()
-                && !account.usage_stale
-                && account.billing_class == api::BillingClass::RateLimited
-                && [account.primary_used, account.secondary_used]
-                    .into_iter()
-                    .flatten()
-                    .next()
-                    .is_some()
-                && [account.primary_used, account.secondary_used]
-                    .into_iter()
-                    .flatten()
-                    .all(|used| used.is_finite() && used < 100.0)
-        })
-        .min_by(|left, right| {
-            left.live_sessions
-                .cmp(&right.live_sessions)
-                .then_with(|| {
-                    left.recent_429_rate
-                        .unwrap_or(f64::MAX)
-                        .total_cmp(&right.recent_429_rate.unwrap_or(f64::MAX))
-                })
-                .then_with(|| {
-                    left.usage_score
-                        .unwrap_or(f64::MAX)
-                        .total_cmp(&right.usage_score.unwrap_or(f64::MAX))
-                })
-                .then_with(|| left.alias.cmp(&right.alias))
-        })
-        .map(|account| account.alias.clone())
-        .context("no available included account with rate-limit headroom")
-}
-
-pub fn select_codex_account() -> Result<String> {
-    let catalog = catalog()?.context("codex launch requires a connected account server")?;
-    let mut accounts = catalog.accounts;
-    let rates = recent_429_rates(accounts.iter().map(|account| account.alias.as_str()));
-    for account in &mut accounts {
-        account.recent_429_rate = rates.get(&account.alias).copied();
-    }
-    select_for_codex(&accounts)
-}
-
-fn recent_429_rates<'a>(
-    aliases: impl IntoIterator<Item = &'a str>,
-) -> std::collections::BTreeMap<String, f64> {
-    let wanted: std::collections::BTreeSet<_> = aliases.into_iter().collect();
-    let Ok(report) = recent_429_report() else {
-        return std::collections::BTreeMap::new();
-    };
-    report
-        .get("accounts")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|row| {
-            let alias = row.get("account")?.as_str()?;
-            wanted
-                .contains(alias)
-                .then_some((alias.to_owned(), row.get("rate_429")?.as_f64()?))
-        })
-        .collect()
-}
-
-fn recent_429_report() -> Result<Value> {
-    use std::{io::Seek, os::unix::process::CommandExt, process::Stdio};
-
-    // A regular file cannot fill a pipe or wait for a descendant to close it.
-    let mut output = tempfile::tempfile()?;
-    let signals = native::LaunchSignals::register()?;
-    let result = (|| {
-        let mut child = std::process::Command::new(std::env::current_exe()?)
-            .args(["rate", "--json", "--minutes", "10"])
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(output.try_clone()?)
-            .stderr(Stdio::null())
-            .spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let signal = signals.received();
-            if signal != 0 {
-                unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-                child.wait().context("reap cancelled rate collector")?;
-                bail!("rate collection cancelled");
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        bail!("rate collection failed");
-                    }
-                    output.rewind()?;
-                    return serde_json::from_reader(output).context("invalid rate report");
-                }
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                result => {
-                    // Include rate's status/ps children, which may hold network or DB waits.
-                    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-                    child.wait().context("reap rate collector")?;
-                    result.context("wait for rate collector")?;
-                    bail!("rate collection timed out");
-                }
-            }
-        }
-    })();
-    signals.reraise()?;
-    result
-}
-
-/// Find the next server account for a 429 recovery. This deliberately shares
-/// the fresh-launch ordering and never offers a reset as a recovery action.
-pub fn find_rate_limit_recovery_candidate(tried: &[String]) -> Result<Option<String>> {
-    let Some(catalog) = catalog()? else {
-        return Ok(None);
-    };
-    let mut accounts = catalog.accounts;
-    let rates = recent_429_rates(accounts.iter().map(|account| account.alias.as_str()));
-    for account in &mut accounts {
-        account.recent_429_rate = rates.get(&account.alias).copied();
-    }
-    Ok(select_for_codex_excluding(&accounts, tried).ok())
-}
-
-/// Plan a reset only after included headroom is unavailable. Spending is deferred
-/// until native activation has checked the home and account migration fences.
-pub(super) fn select_for_activation(
-    accounts: &[Account],
-    allow_resets: bool,
-) -> Result<(String, bool)> {
-    let ready: Vec<_> = accounts
-        .iter()
-        .filter(|a| {
-            [a.primary_used, a.secondary_used]
-                .into_iter()
-                .flatten()
-                .all(|used| used.is_finite() && (0.0..100.0).contains(&used))
-        })
-        .cloned()
-        .collect();
-    if let Ok(alias) = select(&ready) {
-        return Ok((alias, false));
-    }
-    if !allow_resets {
-        return select(accounts).map(|alias| (alias, false));
-    }
-    let inventory = resets()?.context("account server disconnected")?;
-    let mut candidates = Vec::new();
-    for account in accounts {
-        // Only the lender redeems a banked reset (ADR 0004).
-        if account.loan.is_some()
-            || !account.available
-            || account.usage_stale
-            || account.billing_class == api::BillingClass::UsageBased
-            || !account
-                .plan
-                .as_deref()
-                .is_some_and(api::is_known_rate_limited_plan)
-            || ![account.primary_used, account.secondary_used]
-                .into_iter()
-                .flatten()
-                .any(|used| used.is_finite() && used >= 100.0)
-        {
-            continue;
-        }
-        let Some(reset) = inventory.accounts.iter().find(|r| r.alias == account.alias) else {
-            continue;
-        };
-        if let ResetOutcome::Read {
-            applicable,
-            credits,
-            ..
-        } = &reset.outcome
-            && *applicable > 0
-            && let Some(expiry) = credits
-                .iter()
-                .filter(|c| c.is_available())
-                .filter(|c| {
-                    c.expires_at_timestamp()
-                        .is_none_or(|t| t > chrono::Utc::now().timestamp())
-                })
-                .map(|c| c.expires_at_timestamp().unwrap_or(i64::MAX))
-                .min()
-        {
-            candidates.push((expiry, account.alias.clone()));
-        }
-    }
-    candidates.sort();
-    candidates
-        .into_iter()
-        .next()
-        .map(|(_, alias)| (alias, true))
-        .context("no included headroom or qualifying banked reset is available")
-}
-
-fn same_seat(left: &Value, right: &Value) -> Result<bool> {
-    // app-auth's desktop file carries a server access token and no refresh
-    // token: it owns nothing to migrate, hand off, or retire.
-    if right.get("auth_mode").and_then(Value::as_str) == Some("chatgptAuthTokens")
-        && right
-            .pointer("/tokens/refresh_token")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-    {
-        return Ok(false);
-    }
-    if right.get("tokens").is_none_or(Value::is_null)
-        && right.get("access_token").is_none_or(Value::is_null)
-        && right
-            .get("OPENAI_API_KEY")
-            .and_then(Value::as_str)
-            .is_some_and(|k| !k.is_empty())
-    {
-        return Ok(false);
-    }
-    let account = vault::account(left)?;
-    let candidate_account = vault::account(right).ok();
-    let login = api::token_logins(vault::token(left)?);
-    let candidate_login = api::token_logins(vault::token(right)?);
-    if candidate_account
-        .as_ref()
-        .is_some_and(|other| other != &account)
-        || login.differs(&candidate_login)
-    {
-        return Ok(false);
-    }
-    if candidate_account.is_none() || !login.same(&candidate_login) {
-        bail!(
-            "cannot prove workspace or login of a local credential copy; reconcile local homes before migration"
-        );
-    }
-    Ok(true)
-}
-fn holders(paths: &config::Paths) -> Result<Vec<PathBuf>> {
-    let mut holders = vec![paths.codex_auth_json()];
-    // Recovery can install another account under an exec home's original alias.
-    // Match credentials by identity across every known home, not by directory name.
-    for root in [
-        paths.profiles_dir(),
-        paths.login_homes_dir(),
-        paths.exec_homes_dir(),
-    ] {
-        if !root
-            .try_exists()
-            .context("cannot inspect local credential home")?
-        {
-            continue;
-        }
-        if std::fs::symlink_metadata(&root)?.file_type().is_symlink() {
-            bail!("managed home root must be a real directory");
-        }
-        for entry in std::fs::read_dir(root)? {
-            let entry = entry?;
-            if entry.file_type()?.is_symlink() {
-                bail!("managed home must be a real directory");
-            }
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            holders.push(entry.path().join("auth.json"));
-            for session in std::fs::read_dir(entry.path())? {
-                let session = session?;
-                if session
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("session-")
-                {
-                    if !session.file_type()?.is_dir() {
-                        bail!("isolated login session must be a real directory");
-                    }
-                    holders.push(session.path().join("auth.json"));
-                }
-            }
-        }
-    }
-    holders.sort();
-    holders.dedup();
-    Ok(holders)
-}
-
-fn existing_holders(paths: &config::Paths) -> Result<Vec<PathBuf>> {
-    let mut present = Vec::new();
-    for path in holders(paths)? {
-        // Only NotFound means absence. Inaccessible copies may still own refresh.
-        if path
-            .try_exists()
-            .context("cannot inspect local credential path")?
-        {
-            present.push(path);
-        }
-    }
-    Ok(present)
-}
-
-fn prepare_auth(paths: &config::Paths, p: &profile::Profile) -> Result<Value> {
-    let source = if p.dir.join(".central-transfer.json").try_exists()?
-        && p.dir.join(".central-source.json").try_exists()?
-    {
-        p.dir.join(".central-source.json")
-    } else {
-        p.auth_json_path()
-    };
-    let mut auth: Value = serde_json::from_slice(&vault::private_read(&source)?)?;
-    vault::validate_auth(&auth)?;
-    for path in existing_holders(paths)? {
-        let candidate: Value = serde_json::from_slice(&vault::private_read(&path)?)?;
-        if !same_seat(&auth, &candidate)? {
-            continue;
-        }
-        vault::validate_auth(&candidate)?;
-        let a = vault::token(&auth)?;
-        let b = vault::token(&candidate)?;
-        let order = api::token_issued_at(a)
-            .zip(api::token_issued_at(b))
-            .or_else(|| api::token_expiry(a).zip(api::token_expiry(b)));
-        match order {
-            Some((old, new)) if new > old => auth = candidate,
-            Some((old, new)) if new < old => {}
-            _ if auth != candidate => bail!(
-                "cannot determine the latest credentials for {}; reconcile local homes first",
-                p.meta.alias
-            ),
-            _ => {}
-        }
-    }
-    Ok(auth)
-}
-fn retire_local_holders(paths: &config::Paths, p: &profile::Profile, auth: &Value) -> Result<()> {
-    for path in existing_holders(paths)? {
-        let contents = vault::private_read(&path)?;
-        let candidate: Value = serde_json::from_slice(&contents)?;
-        if same_seat(auth, &candidate)? {
-            let backup = p
-                .dir
-                .join(format!(".retired-{}.json", vault::digest(&contents)));
-            if !backup.try_exists()? {
-                vault::create_secret(&backup, &contents)?;
-                store::sync_directory(&p.dir)?;
-            }
-            if path == paths.codex_auth_json() && paths.active_file().try_exists()? {
-                // Clear the marker first: interruption may leave credentials
-                // with no marker, but must not leave a marker without credentials.
-                std::fs::remove_file(paths.active_file())?;
-                store::sync_directory(&paths.codexctl_dir())?;
-            }
-            std::fs::remove_file(&path)?;
-            store::sync_directory(path.parent().context("credential file has no parent")?)?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn require_local_handoff(paths: &config::Paths, remote: &Value) -> Result<()> {
-    for path in existing_holders(paths)? {
-        let local: Value = serde_json::from_slice(&vault::private_read(&path)?)?;
-        if !same_seat(remote, &local)? {
-            continue;
-        }
-        bail!(
-            "local credentials may own this remote account; migrate them with --all --exclusive-owner before selection"
-        );
-    }
-    Ok(())
-}
-
-pub(super) fn local_alias_matches(
-    device: &Connection,
-    account: &Account,
-    dir: &Path,
-) -> Result<bool> {
-    if !dir.try_exists()? {
-        return Ok(true);
-    }
-    let marker = dir.join(".central-transfer.json");
-    if !marker.try_exists()? {
-        return Ok(false);
-    }
-    let transfer: Transfer = serde_json::from_slice(&vault::private_read(&marker)?)?;
-    Ok(transfer.server == device.server
-        && transfer.user_id == device.user_id
-        && transfer.alias == account.alias
-        && transfer.account_id == account.account_id
-        && transfer.confirmed)
-}
-
-fn require_stopped_owners(paths: &config::Paths) -> Result<()> {
-    let processes = std::process::Command::new("ps")
-        .args(["-A", "-o", "pid=,comm="])
-        .output()
-        .context("cannot check running Codex owners")?;
-    if !processes.status.success() {
-        bail!("cannot check running Codex owners");
-    }
-    for line in String::from_utf8_lossy(&processes.stdout).lines() {
-        let mut fields = line.trim().splitn(2, char::is_whitespace);
-        let pid = fields.next().context("invalid process list")?;
-        let command = fields.next().unwrap_or("").trim();
-        if !std::path::Path::new(command)
-            .file_name()
-            .is_some_and(|n| n == "codex")
-        {
-            continue;
-        }
-        #[cfg(target_os = "linux")]
-        let environment = match std::fs::read(format!("/proc/{pid}/environ")) {
-            Ok(v) => String::from_utf8_lossy(&v).replace('\0', " "),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => bail!("cannot identify a running Codex home"),
-        };
-        #[cfg(not(target_os = "linux"))]
-        let environment = {
-            let result = std::process::Command::new("ps")
-                .args(["eww", "-p", pid, "-o", "command="])
-                .output()?;
-            if result.stdout.is_empty() {
-                continue;
-            }
-            if !result.status.success() {
-                bail!("cannot identify a running Codex home");
-            }
-            String::from_utf8_lossy(&result.stdout).into_owned()
-        };
-        let home = paths.home.to_str().context("home path must be UTF-8")?;
-        // Inspect only ownership. Never print process environments or command arguments.
-        if environment.contains(&format!("HOME={home}"))
-            || environment.contains(&format!("CODEX_HOME={home}/"))
-        {
-            bail!("stop every Codex process using this home before transferring refresh ownership");
-        }
-    }
-    Ok(())
-}
-
-/// Resolve a model only when the CLI or configuration names it exactly.
-pub fn effective_model(args: &[String]) -> Result<Option<String>> {
-    let paths = crate::config::default_paths()?;
-    let path = paths.codex_home().join("config.toml");
-    let doc = if path.try_exists()? {
-        std::fs::read_to_string(path)?.parse::<toml_edit::DocumentMut>()?
-    } else {
-        toml_edit::DocumentMut::new()
-    };
-    let profile = doc.get("profile").and_then(toml_edit::Item::as_str);
-    let mut model = profile
-        .and_then(|p| doc.get("profiles")?.get(p)?.get("model")?.as_str())
-        .or_else(|| doc.get("model").and_then(toml_edit::Item::as_str))
-        .map(str::to_owned);
-    let normalized = super::native::pinned_arguments(args)?;
-    let mut arguments = normalized.iter();
-    while let Some(arg) = arguments.next() {
-        if arg == "--" {
-            break;
-        }
-        if arg == "--model" || arg == "-m" {
-            model = arguments.next().cloned();
-        } else if let Some(value) = arg
-            .strip_prefix("--model=")
-            .or_else(|| arg.strip_prefix("-m").filter(|v| !v.is_empty()))
-        {
-            model = Some(value.into());
-        } else if (arg == "-c" || arg == "--config")
-            && let Some(value) = arguments.next()
-        {
-            let parsed = value.parse::<toml_edit::DocumentMut>();
-            if let Some((key, raw)) = value.split_once('=')
-                && key.trim() == "model"
-            {
-                model = Some(
-                    parsed
-                        .ok()
-                        .and_then(|doc| {
-                            doc.get("model")
-                                .and_then(toml_edit::Item::as_str)
-                                .map(str::to_owned)
-                        })
-                        .unwrap_or_else(|| raw.trim().to_owned()),
-                );
-            }
-        }
-    }
-    Ok(model.filter(|m| crate::RELAY_KNOWN_MODELS.contains(&m.as_str())))
-}
-
-fn capacity_plan(
-    args: &[String],
-    session: Option<&str>,
-    tried: &[String],
-) -> Result<Option<String>> {
-    let model =
-        effective_model(args)?.context("capacity recovery requires an exact known model")?;
-    let catalog = catalog()?.context("capacity recovery requires an account server")?;
-    let connection = catalog.connection;
-    let rates = recent_429_rates(catalog.accounts.iter().map(|a| a.alias.as_str()));
-    let input = super::capacity::PlanRequest {
-        model,
-        session_id: session.map(str::to_owned),
-        failed_alias: tried.last().cloned(),
-        tried: tried.to_vec(),
-        recent_429_rates: rates,
-    };
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        transport::origin(&connection.server)?;
-        let response: super::capacity::Plan = check(
-            transport::blocking()?
-                .post(format!(
-                    "{}/v1/capacity/plan",
-                    connection.server.trim_end_matches('/')
-                ))
-                .timeout(Duration::from_secs(3))
-                .bearer_auth(secret(&connection)?)
-                .json(&input)
-                .send()?,
-        )?
-        .json()?;
-        if let Some(alias) = response.alias {
-            return Ok(Some(alias));
-        }
-        if session.is_some()
-            && response.reason.as_deref() == Some("evidence_pending")
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
-        }
-        bail!(
-            "capacity policy stopped: {}",
-            response.reason.as_deref().unwrap_or("invalid_plan")
-        );
-    }
-}
-
-pub fn select_codex_account_for_model(args: &[String]) -> Result<String> {
-    if effective_model(args)?.is_none() {
-        return select_codex_account();
-    }
-    capacity_plan(args, None, &[])?.context("capacity policy: no available included account")
-}
-
-pub fn capacity_recovery_candidate(
-    args: &[String],
-    session: &str,
-    tried: &[String],
-) -> Result<Option<String>> {
-    capacity_plan(args, Some(session), tried)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{profile, status_json};
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
     #[test]

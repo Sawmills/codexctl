@@ -20,7 +20,7 @@ mod watchdog;
 pub use terminal::TerminalObserver;
 
 pub(crate) use routing::{
-    central_provider, configure as configure_central_route, preflight_configuration,
+    RouteProof, central_provider, configure as configure_central_route, preflight_configuration,
     preflight_route,
 };
 
