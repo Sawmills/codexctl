@@ -1093,7 +1093,7 @@ async fn disconnected_import_waiting_for_admission_does_not_leave_detached_work(
         .acquire_many_owned(128)
         .await
         .unwrap();
-    let mut request = Box::pin(import(
+    let mut request = Box::pin(super::import::import(
         State(fixture.broker.clone()),
         fixture.headers.clone(),
         Ok(Json(Import {
