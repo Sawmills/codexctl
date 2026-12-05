@@ -410,14 +410,7 @@ impl std::fmt::Display for ResetError {
         }
     }
 }
-impl std::error::Error for ResetError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for ResetError {}
 impl From<anyhow::Error> for ResetError {
     fn from(error: anyhow::Error) -> Self {
         Self::Other(error)

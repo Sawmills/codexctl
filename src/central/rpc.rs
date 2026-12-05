@@ -30,14 +30,7 @@ impl std::fmt::Display for OwnerReadError {
     }
 }
 
-impl std::error::Error for OwnerReadError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for OwnerReadError {}
 
 impl OwnerReadError {
     pub(super) fn into_anyhow(self) -> anyhow::Error {

@@ -226,14 +226,7 @@ impl std::fmt::Display for LoginCreateError {
         }
     }
 }
-impl std::error::Error for LoginCreateError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for LoginCreateError {}
 impl From<anyhow::Error> for LoginCreateError {
     fn from(error: anyhow::Error) -> Self {
         Self::Other(error)

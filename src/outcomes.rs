@@ -306,9 +306,13 @@ pub(crate) fn with_selection_receipt<T>(
     operation: impl FnOnce(&mut SelectionReceipt) -> Result<T>,
 ) -> Result<T> {
     let mut receipt = SelectionReceipt::default();
-    let result = operation(&mut receipt);
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| operation(&mut receipt)));
     receipt.flush(root);
-    result
+    match outcome {
+        Ok(result) => result,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 impl SelectionReceipt {

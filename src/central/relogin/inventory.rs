@@ -43,14 +43,7 @@ impl std::fmt::Display for AdmissionError {
         }
     }
 }
-impl std::error::Error for AdmissionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Denied(denied) => Some(denied),
-            Self::Storage(error) => Some(error.as_ref()),
-        }
-    }
-}
+impl std::error::Error for AdmissionError {}
 impl From<AdmissionDenied> for AdmissionError {
     fn from(denied: AdmissionDenied) -> Self {
         Self::Denied(denied)

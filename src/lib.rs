@@ -17,7 +17,7 @@ pub(crate) mod state_cap;
 pub mod status_format;
 pub mod status_json;
 pub mod status_pace;
-pub(crate) mod statusline;
+pub mod statusline;
 pub mod store;
 
 pub use cli::run_cli;

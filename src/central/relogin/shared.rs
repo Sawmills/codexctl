@@ -640,10 +640,7 @@ struct WorkerGuard {
 impl WorkerGuard {
     fn claim(broker: &AccountServer, op: &LoginOperation) -> Result<Option<Self>, HttpError> {
         let key = (op.user.clone(), op.id.clone());
-        let mut workers = broker
-            .shared_login_workers
-            .lock()
-            .map_err(|_| failure(broker))?;
+        let mut workers = crate::lock_unpoisoned(&broker.shared_login_workers);
         if !workers.insert(key.clone()) {
             return Ok(None);
         }
@@ -655,9 +652,7 @@ impl WorkerGuard {
 }
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
-        if let Ok(mut workers) = self.broker.shared_login_workers.lock() {
-            workers.remove(&self.key);
-        }
+        crate::lock_unpoisoned(&self.broker.shared_login_workers).remove(&self.key);
     }
 }
 fn spawn_worker(

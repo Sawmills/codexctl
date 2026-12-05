@@ -447,14 +447,7 @@ impl std::fmt::Display for ResetConsumeError {
         }
     }
 }
-impl std::error::Error for ResetConsumeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Other(error) => Some(error.as_ref()),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for ResetConsumeError {}
 impl From<anyhow::Error> for ResetConsumeError {
     fn from(error: anyhow::Error) -> Self {
         Self::Other(error)

@@ -39,6 +39,9 @@ impl SharedConnectionSlot {
             .await
             .context("central PostgreSQL connect timed out")??;
         let mut slot = self.0.lock().await;
+        if let Some(existing) = slot.as_ref().filter(|client| !client.is_closed()) {
+            return Ok(existing.clone());
+        }
         *slot = Some(client.clone());
         Ok(client)
     }
@@ -474,7 +477,9 @@ impl PostgresStore {
             bail!(AccountRemoved);
         }
         if let Some(claims) = claims.as_ref() {
-            identity::check_claims(&client, &record.account_id, claims).await?;
+            identity::check_claims(&client, &record.account_id, claims)
+                .await
+                .map_err(identity::IdentityCheckError::into_anyhow)?;
         }
         let changed = client.execute(
             "INSERT INTO central_accounts(account_id,user_id,alias,workspace,login,encrypted_vault,revision) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(account_id) DO UPDATE SET user_id=EXCLUDED.user_id,alias=EXCLUDED.alias,workspace=EXCLUDED.workspace,login=EXCLUDED.login,encrypted_vault=EXCLUDED.encrypted_vault,revision=EXCLUDED.revision,updated_at=now() WHERE central_accounts.revision < EXCLUDED.revision AND central_accounts.deleted_at IS NULL",

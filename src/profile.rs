@@ -801,8 +801,19 @@ pub fn delete_profile_from(paths: &Paths, alias: &str) -> Result<()> {
     std::fs::remove_dir_all(&dir).with_context(|| format!("failed to remove {}", dir.display()))?;
     // Clear the active marker under the same store lock so deleting the active
     // profile never leaves a dangling pointer or races with a concurrent switch.
-    if get_active_from(paths).ok().flatten().as_deref() == Some(alias) {
-        let _ = std::fs::remove_file(paths.active_file());
+    if get_active_from(paths)?.as_deref() == Some(alias) {
+        match std::fs::remove_file(paths.active_file()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to clear active marker {}",
+                        paths.active_file().display()
+                    )
+                });
+            }
+        }
     }
     Ok(())
 }

@@ -65,14 +65,7 @@ impl std::fmt::Display for CandidateValidationError {
         }
     }
 }
-impl std::error::Error for CandidateValidationError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Mismatch => None,
-            Self::Other(error) => Some(error.as_ref()),
-        }
-    }
-}
+impl std::error::Error for CandidateValidationError {}
 impl From<anyhow::Error> for CandidateValidationError {
     fn from(error: anyhow::Error) -> Self {
         Self::Other(error)
@@ -116,14 +109,15 @@ impl std::fmt::Display for IdentityCheckError {
         }
     }
 }
-impl std::error::Error for IdentityCheckError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl IdentityCheckError {
+    pub(super) fn into_anyhow(self) -> anyhow::Error {
         match self {
-            Self::Denied(denied) => Some(denied),
-            Self::Other(error) => Some(error.as_ref()),
+            Self::Denied(denied) => anyhow::Error::new(denied),
+            Self::Other(error) => error,
         }
     }
 }
+impl std::error::Error for IdentityCheckError {}
 impl From<IdentityDenied> for IdentityCheckError {
     fn from(denied: IdentityDenied) -> Self {
         Self::Denied(denied)
