@@ -46,9 +46,9 @@ enum Commands {
         #[arg(long, conflicts_with = "enable")]
         disable: bool,
     },
-    /// Restore the Codex provider that was selected before remote use.
+    /// Restore the Codex provider that was selected before account-server use.
     Disconnect,
-    /// Register a remote account alias for ordinary codexctl use.
+    /// Register a server account alias for ordinary codexctl use.
     Connect {
         #[arg(long)]
         alias: String,
@@ -57,7 +57,7 @@ enum Commands {
         #[arg(long)]
         token_file: PathBuf,
     },
-    /// Import credentials into a new encrypted server vault. Transfer refresh ownership first.
+    /// Migrate credentials into a new encrypted account-server vault. Stop existing refresh owners first.
     Init {
         #[arg(long)]
         state: PathBuf,
@@ -87,7 +87,7 @@ enum Commands {
         #[arg(long)]
         token_file: PathBuf,
     },
-    /// Revoke future broker access. Already-issued access tokens remain valid until expiry.
+    /// Revoke future account-server access. Already-issued access tokens remain valid until expiry.
     Revoke {
         #[arg(long)]
         state: PathBuf,

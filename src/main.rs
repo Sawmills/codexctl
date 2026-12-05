@@ -230,7 +230,7 @@ enum Commands {
         forget: bool,
     },
     #[cfg(feature = "central-prototype")]
-    /// Transfer local profiles to the server after stopping all credential owners.
+    /// Migrate profiles to the account server after stopping all refresh owners.
     Migrate {
         #[arg(long)]
         all: bool,

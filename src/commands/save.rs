@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 
 use crate::api;
 use crate::commands::adopt;
-use crate::commands::alias;
 use crate::config;
 use crate::profile;
 use crate::store;
@@ -48,7 +47,8 @@ pub fn run(alias: Option<&str>, label: Option<&str>, allow_adopt: bool) -> Resul
         .email
         .clone()
         .or_else(|| fetch_email(&auth.access_token));
-    let resolved_alias = match alias::optional(alias)? {
+    let explicit_alias = alias.map(store::validate_alias).transpose()?;
+    let resolved_alias = match explicit_alias {
         Some(a) => a.to_string(),
         None => match &email {
             Some(e) => store::validate_alias(e)
@@ -128,7 +128,7 @@ pub fn run(alias: Option<&str>, label: Option<&str>, allow_adopt: bool) -> Resul
             &resolved_alias,
             auth.account_id.as_deref(),
             &api::token_logins(&auth.access_token),
-            alias::optional(alias)?.is_some(),
+            explicit_alias.is_some(),
         )?;
         // Read before the question is asked: this is the credential the operator
         // is being shown and agreeing to replace. Reading it afterwards would
@@ -208,7 +208,7 @@ pub fn run(alias: Option<&str>, label: Option<&str>, allow_adopt: bool) -> Resul
         email.as_deref(),
         &snapshot,
         &auth,
-        alias::optional(alias)?.is_some(),
+        explicit_alias.is_some(),
         confirmed_state,
         adoption_approved,
     );

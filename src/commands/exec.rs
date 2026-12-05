@@ -5,7 +5,6 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::api;
-use crate::commands::alias;
 use crate::commands::codex::restore_before_codex_resume;
 use crate::config::{self, Paths};
 use crate::profile;
@@ -55,7 +54,7 @@ fn refuse_inherited_codex_home(codex_home: Option<&OsStr>) -> Result<()> {
 /// profile marker are never written, so two pinned launches cannot take each
 /// other's account, and neither can a concurrent `codexctl use`.
 fn run_from(paths: &Paths, account: &str, args: &[String]) -> Result<i32> {
-    let alias = alias::required(account)?;
+    let alias = store::validate_alias(account)?;
     let Some((program, arguments)) = args.split_first() else {
         bail!("no command to run. Use 'codexctl exec --account <alias> -- <command> [args...]'");
     };

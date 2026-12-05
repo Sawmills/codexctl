@@ -762,14 +762,6 @@ pub fn extract_account_id(token: &str) -> Option<String> {
 /// Who a token belongs to, for deciding whether two credentials are the same
 /// account.
 ///
-/// `chatgpt_user_id` names the login when the token carries it. `sub` is the
-/// same fact by another name and every token has one, so it is the fallback —
-/// without it two seats in one workspace both resolve to "unknown" and an
-/// ownership guard reads that as agreement.
-pub fn token_login(token: &str) -> Option<String> {
-    token_logins(token).canonical()
-}
-
 /// Every login claim a token makes, kept apart by the claim it came from.
 ///
 /// Both are retained rather than one chosen, because a token gaining
@@ -841,11 +833,6 @@ pub fn token_logins(token: &str) -> Logins {
         uid: token_identity(token).and_then(|identity| identity.user_id),
         sub: token_subject(token),
     }
-}
-
-/// The same tag for a `chatgpt_user_id` already recorded in metadata.
-pub fn recorded_login(user_id: &str) -> String {
-    format!("uid:{user_id}")
 }
 
 /// What metadata alone can say about the login: a recorded `chatgpt_user_id`

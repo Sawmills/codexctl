@@ -324,14 +324,7 @@ still fail the report. `codexctl_relay_evidence_dropped_total{reason}` reports
 `queue_full`, `io`, and `daily_limit` losses. This metric has no dedicated alert;
 `codexctl_relay_evidence_maintenance_failures_total` counts failed expiry passes,
 with a bounded local failure log. It has no dedicated alert either. The existing
-exhausted-capacity alerts below remain unchanged. No notification
-delivery was tested for this change.
-
-The devbox routing proof used one healthy turn on a pinned subscription account.
-Recovery and exhaustion were proved with a real Codex 0.160.0 client against a
-fake upstream. Hosted macOS CI validates the change before merge. After the normal
-release and Homebrew install, HQ must run the bounded routing check on one Mac
-lane; no Mac candidate binary or Mac live result is claimed here.
+exhausted-capacity alerts below remain unchanged.
 
 The staging and staging-ha Prometheus rules alert on one exhausted event in a 15-minute
 window. They intentionally exclude `advised`: that outcome means the relay is still

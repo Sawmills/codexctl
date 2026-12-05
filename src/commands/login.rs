@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 
 use crate::api;
-use crate::commands::{adopt, alias, status};
+use crate::commands::{adopt, status};
 use crate::config::{self, Paths};
 use crate::profile;
 use crate::store;
@@ -57,7 +57,7 @@ impl CodexLoginRunner for CodexCliLoginRunner {
 }
 
 pub fn run(alias: &str, label: Option<&str>, allow_adopt: bool) -> Result<()> {
-    let alias = alias::required(alias)?;
+    let alias = store::validate_alias(alias)?;
     let paths = config::default_paths()?;
     let mut runner = CodexCliLoginRunner;
     // The alias actually written may be label-qualified, so report that one.
@@ -91,7 +91,7 @@ fn run_from_with_consent(
     allow_adopt: bool,
     runner: &mut impl CodexLoginRunner,
 ) -> Result<String> {
-    let alias = alias::required(alias)?;
+    let alias = store::validate_alias(alias)?;
     // Validate before the device-auth flow starts. Failing after the operator
     // completed a browser login would read as a failed login even though the
     // profile was saved and made active.

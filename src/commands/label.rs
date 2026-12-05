@@ -1,8 +1,8 @@
 use anyhow::Result;
 
-use crate::commands::alias;
 use crate::config;
 use crate::profile;
+use crate::store;
 
 /// Set or clear a profile's display label.
 ///
@@ -10,11 +10,9 @@ use crate::profile;
 /// uniqueness rule — two accounts may both read `team` without creating a name
 /// that cannot be resolved.
 pub fn run(alias_arg: &str, label: Option<&str>) -> Result<()> {
-    let alias = alias::required(alias_arg)?;
+    let alias = store::validate_alias(alias_arg)?;
     let paths = config::default_paths()?;
-    profile::set_label_from(&paths, alias, label)?;
-
-    match profile::get_profile_from(&paths, alias)?.meta.label {
+    match profile::set_label_from(&paths, alias, label)? {
         Some(label) => println!("labeled '{alias}' as {label}"),
         None => println!("cleared the label on '{alias}'"),
     }

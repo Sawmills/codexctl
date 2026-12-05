@@ -48,3 +48,18 @@ _Avoid_: transfer, handoff, import
 **Login renewal**:
 A new OpenAI sign-in for an existing server account that gives the account server fresh credentials.
 _Avoid_: relogin, re-login
+
+**Loan**:
+A time-bounded grant allowing a teammate (the **borrower**) to use one of another company user's (the **lender**'s) server accounts under the borrower backoff policy.
+
+**Relay**:
+The local HTTP/SSE proxy between Codex and OpenAI that classifies 429 and overload capacity failures, advises retries, and records bounded evidence.
+
+**Banked reset**:
+An expiring credit-backed rate-limit reset held by an account that may be redeemed only after a window is exhausted and only with explicit reset approval.
+
+**Service account**:
+A headless machine credential supplied via environment token rather than an enrolled file token.
+
+**App-auth**:
+Codex's account-server authentication mode where `codexctl` supplies access tokens to Codex through `~/.codex/config.toml` rather than swapping `~/.codex/auth.json`.
