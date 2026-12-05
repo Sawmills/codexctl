@@ -386,6 +386,18 @@ pub enum ExistingSeat {
     Ambiguous(Vec<String>),
 }
 
+impl ExistingSeat {
+    /// Standard refusal message when an account or credential is already saved
+    /// under several aliases. Keeps the duplicate-remediation policy in one owner.
+    pub fn ambiguous_error(aliases: &[String], subject: &str, remedy_verb: &str) -> anyhow::Error {
+        anyhow::anyhow!(
+            "this {subject} is already saved under more than one alias ({}). \
+             Remove the duplicates, or {remedy_verb} one of them directly.",
+            aliases.join(", ")
+        )
+    }
+}
+
 /// Whether another holder of the live access token declares a workspace the
 /// live file does not.
 ///

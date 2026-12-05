@@ -1346,7 +1346,25 @@ pub fn activate(
     allow_resets: bool,
     restart_daemon: bool,
 ) -> Result<bool> {
-    let mut selection = crate::outcomes::SelectionReceipt::default();
+    let receipt_root = config::default_paths()?.codexctl_dir();
+    crate::outcomes::with_selection_receipt(&receipt_root, |selection| {
+        activate_with_receipt(
+            alias,
+            allow_billing,
+            allow_resets,
+            restart_daemon,
+            selection,
+        )
+    })
+}
+
+fn activate_with_receipt(
+    alias: Option<&str>,
+    allow_billing: bool,
+    allow_resets: bool,
+    restart_daemon: bool,
+    selection: &mut crate::outcomes::SelectionReceipt,
+) -> Result<bool> {
     if super::service_account::enabled()? {
         bail!("service jobs cannot activate the host account; run codexctl codex instead");
     }

@@ -116,7 +116,7 @@ impl Reader {
                 }) {
                     "timeout"
                 } else if error.is::<crate::api::AuthExpired>()
-                    || error.to_string().contains("API returned")
+                    || error.is::<crate::api::ApiStatusError>()
                 {
                     "http_status"
                 } else {

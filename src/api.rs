@@ -61,11 +61,16 @@ pub struct RateLimitResponse {
     pub windows_partial: bool,
 }
 
+/// Whether a ChatGPT/Codex plan string denotes usage-based billing.
+pub fn is_usage_based_plan(plan: &str) -> bool {
+    plan.contains("usage_based")
+}
+
 impl RateLimitResponse {
     /// Classify the account before any automatic selection can spend credits.
     pub fn billing_class(&self) -> BillingClass {
         let plan = self.plan_type.as_deref();
-        if plan.is_some_and(|plan| plan.contains("usage_based")) {
+        if plan.is_some_and(is_usage_based_plan) {
             return BillingClass::UsageBased;
         }
         let has_credit_billing = self.credits.as_ref().is_some_and(|credits| {
@@ -84,6 +89,12 @@ impl RateLimitResponse {
             return BillingClass::UsageBased;
         }
         BillingClass::Unknown
+    }
+
+    /// True when overage is open (spend control not reached), meaning the
+    /// account can draw paid credits once included windows exhaust.
+    pub fn allows_overage(&self) -> bool {
+        !self.spend_control.as_ref().is_some_and(|s| s.reached)
     }
 
     /// How many banked resets are held, redeemable or not.
@@ -398,7 +409,7 @@ pub struct ConsumeResetResponse {
 }
 
 #[derive(Debug)]
-pub(crate) struct AuthExpired;
+pub struct AuthExpired;
 
 impl std::fmt::Display for AuthExpired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -406,6 +417,18 @@ impl std::fmt::Display for AuthExpired {
     }
 }
 impl std::error::Error for AuthExpired {}
+
+/// Non-success HTTP status returned by an OpenAI backend endpoint (excluding
+/// 401/403, which are classified as [`AuthExpired`]).
+#[derive(Debug)]
+pub struct ApiStatusError(pub reqwest::StatusCode);
+
+impl std::fmt::Display for ApiStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "API returned {}", self.0)
+    }
+}
+impl std::error::Error for ApiStatusError {}
 
 #[derive(Debug)]
 pub(crate) struct ResetRejected(pub reqwest::StatusCode);
@@ -622,14 +645,35 @@ pub fn fetch_usage(access_token: &str, account_id: Option<&str>) -> Result<RateL
 
     let status = resp.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        anyhow::bail!("expired");
+        return Err(AuthExpired.into());
     }
     if !status.is_success() {
-        anyhow::bail!("API returned {status}");
+        return Err(ApiStatusError(status).into());
     }
 
     resp.json::<RateLimitResponse>()
         .context("failed to parse rate limit response")
+}
+
+/// Best-effort lookup of the account's email address from `/backend-api/me`
+/// when the access token omits an email claim.
+pub fn fetch_email(access_token: &str) -> Option<String> {
+    let client = blocking_http_client().ok()?;
+    let resp = client
+        .get("https://chatgpt.com/backend-api/me")
+        .bearer_auth(access_token)
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    #[derive(Deserialize)]
+    struct MeResponse {
+        email: Option<String>,
+    }
+
+    resp.json::<MeResponse>().ok()?.email
 }
 
 pub async fn fetch_usage_async(
@@ -661,7 +705,7 @@ pub(crate) async fn fetch_usage_at(
         return Err(AuthExpired.into());
     }
     if !status.is_success() {
-        anyhow::bail!("API returned {status}");
+        return Err(ApiStatusError(status).into());
     }
 
     resp.json::<RateLimitResponse>()

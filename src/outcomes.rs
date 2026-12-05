@@ -277,8 +277,8 @@ impl Outcomes {
     }
 }
 
-/// Declare before mutation locks, arm only after the selection commits. Drop
-/// sends once after those locks release, including a later session-repair error.
+/// Tracks a committed usage-based selection so its billing receipt can be sent
+/// explicitly once mutation locks have been released.
 #[derive(Default)]
 pub(crate) struct SelectionReceipt(Option<PendingSelection>);
 
@@ -286,6 +286,20 @@ struct PendingSelection {
     server: String,
     credential: Option<String>,
     report: SelectionReport,
+}
+
+/// Run `operation` with a [`SelectionReceipt`] and flush any committed receipt
+/// explicitly after `operation` returns and its locks have dropped — whether
+/// the tail steps (such as session repair or agent installation) succeeded or
+/// failed.
+pub(crate) fn with_selection_receipt<T>(
+    root: &Path,
+    operation: impl FnOnce(&mut SelectionReceipt) -> Result<T>,
+) -> Result<T> {
+    let mut receipt = SelectionReceipt::default();
+    let result = operation(&mut receipt);
+    receipt.flush(root);
+    result
 }
 
 impl SelectionReceipt {
@@ -311,13 +325,13 @@ impl SelectionReceipt {
             },
         });
     }
-}
 
-impl Drop for SelectionReceipt {
-    fn drop(&mut self) {
+    /// Explicitly deliver a committed selection receipt, recording delivery
+    /// failure metrics under `root` without doing hidden I/O in `Drop`.
+    pub(crate) fn flush(&mut self, root: &Path) {
         let Some(pending) = self.0.take() else { return };
         if send_selection(&pending).is_err() {
-            let count = increment_report_failures().ok();
+            let count = increment_report_failures(root).ok();
             eprintln!(
                 "{}",
                 serde_json::json!({
@@ -373,8 +387,7 @@ fn report_failure_count(root: &Path) -> Result<u64> {
     Ok(value.trim().parse()?)
 }
 
-fn increment_report_failures() -> Result<u64> {
-    let root = crate::config::default_paths()?.codexctl_dir();
+fn increment_report_failures(root: &Path) -> Result<u64> {
     let directory = root.join("outcome-metrics");
     crate::store::ensure_private_dir(&directory)?;
     let lock = OpenOptions::new()
@@ -388,7 +401,7 @@ fn increment_report_failures() -> Result<u64> {
         bail!("invalid outcome counter lock")
     }
     lock.try_lock()?;
-    let count = report_failure_count(&root)?.saturating_add(1);
+    let count = report_failure_count(root)?.saturating_add(1);
     crate::store::atomic_write(
         &directory.join("report-failures"),
         format!("{count}\n").as_bytes(),

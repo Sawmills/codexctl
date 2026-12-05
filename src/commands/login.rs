@@ -342,11 +342,11 @@ fn resolve_target_alias(
                 if aliases.iter().any(|existing| existing == alias) {
                     return Ok(Resolution::Ready(alias.to_string()));
                 }
-                bail!(
-                    "this account is already saved under more than one alias ({}). \
-                     Remove the duplicates, or log in with one of them directly.",
-                    aliases.join(", ")
-                )
+                return Err(profile::ExistingSeat::ambiguous_error(
+                    &aliases,
+                    "account",
+                    "log in with",
+                ));
             }
             _ => {}
         }
@@ -383,11 +383,11 @@ fn resolve_target_alias(
             profile::ExistingSeat::Ambiguous(aliases)
                 if !aliases.iter().any(|existing| existing == alias) =>
             {
-                bail!(
-                    "this account is already saved under more than one alias ({}). \
-                     Remove the duplicates, or log in with one of them directly.",
-                    aliases.join(", ")
-                )
+                return Err(profile::ExistingSeat::ambiguous_error(
+                    aliases,
+                    "account",
+                    "log in with",
+                ));
             }
             _ => {}
         }
@@ -420,11 +420,11 @@ fn resolve_target_alias(
             // holds something this account cannot be matched to, so membership
             // says only that the credential is stored there — which for an
             // exact-token match can mean a profile for another workspace.
-            bail!(
-                "this account is already saved under more than one alias ({}). \
-                 Remove the duplicates, or log in with one of them directly.",
-                aliases.join(", ")
-            )
+            return Err(profile::ExistingSeat::ambiguous_error(
+                &aliases,
+                "account",
+                "log in with",
+            ));
         }
         profile::ExistingSeat::None => {}
     }

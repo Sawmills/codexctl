@@ -517,7 +517,7 @@ fn recovery_class(usage: &api::RateLimitResponse) -> Option<RecoveryClass> {
     }
     // Spend cap reached => overage closed => the account hard-stops at 100% and
     // never bills. Spend cap NOT reached => overage open => it draws credits ($).
-    let bills_credits = !usage.spend_control.as_ref().is_some_and(|s| s.reached);
+    let bills_credits = usage.allows_overage();
     let score = rate_limit_score(usage);
     if score >= RATE_LIMIT_EXHAUSTED {
         // A rate-limit window is already at 100%. The backend only reports a
@@ -599,7 +599,7 @@ fn rate_limit_score(usage: &api::RateLimitResponse) -> f64 {
 }
 
 fn selection_bills_credits(usage: &api::RateLimitResponse) -> bool {
-    !usage.spend_control.as_ref().is_some_and(|s| s.reached)
+    usage.allows_overage()
 }
 
 fn fetch_usages(
