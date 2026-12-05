@@ -8,7 +8,7 @@ use crate::central::{
     catalog,
     managed::{self, Broker, HttpError, User, account_key},
     server::{Owner, TokenResponse},
-    storage::{CentralStore, StoreMode},
+    storage::CentralStore,
     vault,
 };
 use axum::{
@@ -125,11 +125,7 @@ impl Broker {
     }
 
     async fn company_users(&self) -> Result<Vec<User>, HttpError> {
-        let users = if let Some(central) = self
-            .central
-            .as_ref()
-            .filter(|central| central.mode() != StoreMode::File)
-        {
+        let users = if let Some(central) = self.shared_store() {
             managed::central_registry_users(central).await
         } else if let Some(registry) = self.registry.as_ref() {
             registry
@@ -143,11 +139,7 @@ impl Broker {
     }
 
     async fn lender_enabled(&self, lender: &str) -> Result<bool, HttpError> {
-        if let Some(central) = self
-            .central
-            .as_ref()
-            .filter(|central| central.mode() != StoreMode::File)
-        {
+        if let Some(central) = self.shared_store() {
             return central
                 .enabled_user(lender)
                 .await
@@ -271,11 +263,7 @@ impl Broker {
         // account, so the shared store decides whether the lender's account
         // still exists and which login it holds now.
         let mut shared_subject = None;
-        let removed = match self
-            .central
-            .as_ref()
-            .filter(|central| central.mode() != StoreMode::File)
-        {
+        let removed = match self.shared_store() {
             Some(central) => match central
                 .account_by_alias_state(&grant.lender, &grant.alias)
                 .await
@@ -613,11 +601,7 @@ async fn lend(
         .await
         .map_err(|error| broker.loan_failure("create", error))?
     {
-        if let Some(central) = broker
-            .central
-            .as_ref()
-            .filter(|s| s.mode() != crate::central::storage::StoreMode::File)
-        {
+        if let Some(central) = broker.shared_store() {
             let states = central
                 .account_lifecycles(std::slice::from_ref(&account_id))
                 .await

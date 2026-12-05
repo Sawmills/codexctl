@@ -57,34 +57,26 @@ async fn bounded_db<T>(future: impl std::future::Future<Output = Result<T>>) -> 
 pub enum StoreMode {
     File,
     Postgres,
-    Dual,
 }
 
 impl StoreMode {
     pub fn from_env() -> Result<Self> {
-        let mut configured = std::env::var("CODEXCTL_CENTRAL_STORE")
+        let configured = std::env::var("CODEXCTL_CENTRAL_STORE")
             .unwrap_or_else(|_| "file".into())
             .to_ascii_lowercase();
         let dual_write = std::env::var("CODEXCTL_CENTRAL_DUAL_WRITE")
             .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
-        if dual_write && configured == "file" {
-            configured = "dual".into();
+        if dual_write || configured == "dual" {
+            bail!("central storage only supports file or postgres mode; dual mode is retired");
         }
         match configured.as_str() {
             "file" => Ok(Self::File),
             "postgres" => Ok(Self::Postgres),
-            "dual" => Ok(Self::Dual),
             value => {
-                bail!("invalid CODEXCTL_CENTRAL_STORE value {value:?}; use file, postgres, or dual")
+                bail!("invalid CODEXCTL_CENTRAL_STORE value {value:?}; use file or postgres")
             }
         }
-    }
-
-    pub fn dual_write_enabled() -> bool {
-        std::env::var("CODEXCTL_CENTRAL_DUAL_WRITE")
-            .map(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(false)
     }
 }
 
@@ -93,7 +85,6 @@ impl std::fmt::Display for StoreMode {
         f.write_str(match self {
             Self::File => "file",
             Self::Postgres => "postgres",
-            Self::Dual => "dual",
         })
     }
 }
@@ -195,11 +186,6 @@ pub struct PostgresStore {
 pub enum CentralStore {
     File(FileStore),
     Postgres(PostgresStore),
-    Dual {
-        file: FileStore,
-        postgres: PostgresStore,
-        mirror_failures: Arc<std::sync::atomic::AtomicU64>,
-    },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -379,7 +365,7 @@ impl CentralStore {
 
     #[cfg(all(test, feature = "central-real-db-tests"))]
     pub(super) async fn settle_test_observations(&self) -> Result<()> {
-        if let Self::Postgres(db) | Self::Dual { postgres: db, .. } = self {
+        if let Self::Postgres(db) = self {
             let client = db.cached_client(&db.observation_client).await?;
             tokio::time::timeout(Duration::from_secs(5), client.simple_query("SELECT 1")).await??;
         }
@@ -392,7 +378,7 @@ impl CentralStore {
     ) -> Result<(Self, Arc<tokio_postgres::Client>, String)> {
         let mut isolated = self.clone();
         let db = match &mut isolated {
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => db,
+            Self::Postgres(db) => db,
             Self::File(_) => bail!("PostgreSQL required for backfill test"),
         };
         let test_url = reqwest::Url::parse(&db.url)?;
@@ -429,7 +415,7 @@ impl CentralStore {
     ) -> Result<(Self, Arc<tokio_postgres::Client>, String)> {
         let mut isolated = self.clone();
         let db = match &mut isolated {
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => db,
+            Self::Postgres(db) => db,
             Self::File(_) => bail!("PostgreSQL required for isolated schema"),
         };
         let schema = format!(
@@ -453,25 +439,19 @@ impl CentralStore {
         Ok((isolated, control, schema))
     }
 
-    /// Open the configured backend.  `file` does not require a database URL;
-    /// PostgreSQL and dual mode fail early when one is not configured.
+    /// Open the configured backend. `file` does not require a database URL;
+    /// PostgreSQL fails early when one is not configured.
     pub async fn from_env(state: &Path, key: &Path) -> Result<Self> {
         Self::from_mode(StoreMode::from_env()?, state, key).await
     }
 
     pub async fn from_mode(mode: StoreMode, state: &Path, key: &Path) -> Result<Self> {
-        let file = FileStore {
-            state: state.into(),
-            key: key.into(),
-        };
         match mode {
-            StoreMode::File => Ok(Self::File(file)),
+            StoreMode::File => Ok(Self::File(FileStore {
+                state: state.into(),
+                key: key.into(),
+            })),
             StoreMode::Postgres => Ok(Self::Postgres(PostgresStore::connect(key).await?)),
-            StoreMode::Dual => Ok(Self::Dual {
-                file,
-                postgres: PostgresStore::connect(key).await?,
-                mirror_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            }),
         }
     }
 
@@ -479,17 +459,13 @@ impl CentralStore {
         match self {
             Self::File(file) => file.migrate(),
             Self::Postgres(db) => db.migrate().await,
-            Self::Dual { file, postgres, .. } => {
-                file.migrate()?;
-                postgres.migrate().await
-            }
         }
     }
 
     pub(in crate::central) async fn require_identity_ready(&self) -> Result<()> {
         let ready = match self {
             Self::File(_) => true,
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => db
+            Self::Postgres(db) => db
                 .identity_ready()
                 .await
                 .context("apply the supported identity migration before serving")?,
@@ -504,15 +480,19 @@ impl CentralStore {
         match self {
             Self::File(_) => StoreMode::File,
             Self::Postgres(_) => StoreMode::Postgres,
-            Self::Dual { .. } => StoreMode::Dual,
         }
+    }
+
+    /// True when this store is backed by shared PostgreSQL HA state rather than
+    /// single-host local file storage.
+    pub fn is_shared(&self) -> bool {
+        matches!(self, Self::Postgres(_))
     }
 
     pub async fn reachable(&self) -> bool {
         match self {
             Self::File(file) => file.path().exists() || file.state.exists(),
             Self::Postgres(db) => bounded_db(db.client()).await.is_ok(),
-            Self::Dual { postgres, .. } => bounded_db(postgres.client()).await.is_ok(),
         }
     }
 
@@ -522,7 +502,6 @@ impl CentralStore {
         match self {
             Self::File(_) => Ok(true),
             Self::Postgres(db) => db.relay_event_allowed(device).await,
-            Self::Dual { postgres, .. } => postgres.relay_event_allowed(device).await,
         }
     }
 
@@ -533,11 +512,6 @@ impl CentralStore {
         match self {
             Self::File(_) => Ok(true),
             Self::Postgres(db) => db.relay_event_allowed_with_limits(&id, 256.0, 64.0).await,
-            Self::Dual { postgres, .. } => {
-                postgres
-                    .relay_event_allowed_with_limits(&id, 256.0, 64.0)
-                    .await
-            }
         }
     }
 
@@ -551,12 +525,6 @@ impl CentralStore {
                 db.retire_relay_event_limiter(&format!("capacity:{device}"))
                     .await
             }
-            Self::Dual { postgres, .. } => {
-                postgres.retire_relay_event_limiter(device).await?;
-                postgres
-                    .retire_relay_event_limiter(&format!("capacity:{device}"))
-                    .await
-            }
         }
     }
 
@@ -566,16 +534,9 @@ impl CentralStore {
         }
         match self {
             Self::File(file) => file.save_registry(name, payload),
-            Self::Postgres(_) | Self::Dual { .. } => {
+            Self::Postgres(_) => {
                 bail!("generic registry blobs are unsupported; use typed entities")
             }
-        }
-    }
-
-    pub async fn load_registry(&self, _name: &str) -> Result<Option<Vec<u8>>> {
-        match self {
-            Self::File(_) => Ok(None),
-            Self::Postgres(_) | Self::Dual { .. } => Ok(None),
         }
     }
 
@@ -584,7 +545,6 @@ impl CentralStore {
         match self {
             Self::File(_) => Ok(Vec::new()),
             Self::Postgres(db) => bounded_db(db.load_registry_entities(name)).await,
-            Self::Dual { postgres, .. } => bounded_db(postgres.load_registry_entities(name)).await,
         }
     }
 
@@ -594,7 +554,6 @@ impl CentralStore {
         match self {
             Self::File(_) => Ok(None),
             Self::Postgres(db) => bounded_db(db.authorized_device(token_hash)).await,
-            Self::Dual { postgres, .. } => bounded_db(postgres.authorized_device(token_hash)).await,
         }
     }
 
@@ -602,7 +561,6 @@ impl CentralStore {
         match self {
             Self::File(_) => Ok(false),
             Self::Postgres(db) => bounded_db(db.enabled_user(id)).await,
-            Self::Dual { postgres, .. } => bounded_db(postgres.enabled_user(id)).await,
         }
     }
 
@@ -615,9 +573,6 @@ impl CentralStore {
         match self {
             Self::File(_) => Ok(Vec::new()),
             Self::Postgres(db) => bounded_db(db.load_registry_entity_revisions(name)).await,
-            Self::Dual { postgres, .. } => {
-                bounded_db(postgres.load_registry_entity_revisions(name)).await
-            }
         }
     }
 
@@ -632,9 +587,6 @@ impl CentralStore {
         match self {
             Self::File(_) => Ok(Vec::new()),
             Self::Postgres(db) => bounded_db(db.load_device_entity_revisions(tenant)).await,
-            Self::Dual { postgres, .. } => {
-                bounded_db(postgres.load_device_entity_revisions(tenant)).await
-            }
         }
     }
 
@@ -649,9 +601,6 @@ impl CentralStore {
             Self::File(_) => Ok(None),
             Self::Postgres(db) => {
                 bounded_db(db.load_device_entity_revision(tenant, entity_id)).await
-            }
-            Self::Dual { postgres, .. } => {
-                bounded_db(postgres.load_device_entity_revision(tenant, entity_id)).await
             }
         }
     }
@@ -676,9 +625,6 @@ impl CentralStore {
         match self {
             Self::File(_) => Ok(()),
             Self::Postgres(db) => bounded_db(db.save_registry_entities(name, entries)).await,
-            Self::Dual { postgres, .. } => {
-                bounded_db(postgres.save_registry_entities(name, entries)).await
-            }
         }
     }
 
@@ -701,15 +647,6 @@ impl CentralStore {
                 bounded_db(db.save_registry_entity_cas(name, entity_id, payload, expected_revision))
                     .await
             }
-            Self::Dual { postgres, .. } => {
-                bounded_db(postgres.save_registry_entity_cas(
-                    name,
-                    entity_id,
-                    payload,
-                    expected_revision,
-                ))
-                .await
-            }
         }
     }
 
@@ -731,15 +668,6 @@ impl CentralStore {
                 bounded_db(db.save_device_entity_cas(tenant, entity_id, payload, expected_revision))
                     .await
             }
-            Self::Dual { postgres, .. } => {
-                bounded_db(postgres.save_device_entity_cas(
-                    tenant,
-                    entity_id,
-                    payload,
-                    expected_revision,
-                ))
-                .await
-            }
         }
     }
 
@@ -754,8 +682,7 @@ impl CentralStore {
         };
         let target = match self {
             Self::Postgres(db) => db,
-            Self::Dual { postgres, .. } => postgres,
-            Self::File(_) => bail!("backfill requires PostgreSQL or dual central storage"),
+            Self::File(_) => bail!("backfill requires PostgreSQL central storage"),
         };
         backfill::authorize(target, scan_exception)
             .await
@@ -943,27 +870,6 @@ impl CentralStore {
         match self {
             Self::File(file) => file.save_account(record),
             Self::Postgres(db) => bounded_db(db.save_account(record)).await,
-            Self::Dual {
-                file,
-                postgres,
-                mirror_failures,
-            } => {
-                bounded_db(postgres.save_account(record)).await?;
-                let mirror = file.clone();
-                let record = record.clone();
-                let result =
-                    tokio::task::spawn_blocking(move || mirror.save_account_if_newer(&record))
-                        .await
-                        .context("central file mirror task failed")?;
-                if let Err(error) = result {
-                    mirror_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({"operation":"central_store_mirror","backend":"file","stage":"save_account","reason":error.to_string()})
-                    );
-                }
-                Ok(())
-            }
         }
     }
 
@@ -983,14 +889,6 @@ impl CentralStore {
                 .load_account(account_id)?
                 .map_or(AccountState::Missing, AccountState::Active)),
             Self::Postgres(db) => bounded_db(db.account_state(account_id)).await,
-            Self::Dual { file, postgres, .. } => {
-                match bounded_db(postgres.account_state(account_id)).await? {
-                    AccountState::Missing => Ok(file
-                        .load_account(account_id)?
-                        .map_or(AccountState::Missing, AccountState::Active)),
-                    state => Ok(state),
-                }
-            }
         }
     }
 
@@ -1002,7 +900,7 @@ impl CentralStore {
         ids: &[String],
     ) -> Result<BTreeMap<String, AccountState<i64>>> {
         let db = match self {
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => db,
+            Self::Postgres(db) => db,
             Self::File(_) => bail!("shared lifecycle lookup requires PostgreSQL"),
         };
         bounded_db(async {
@@ -1039,9 +937,6 @@ impl CentralStore {
         match self {
             Self::File(_) => Ok(None),
             Self::Postgres(db) => bounded_db(db.lookup_active_account_alias(user_id, alias)).await,
-            Self::Dual { postgres, .. } => {
-                bounded_db(postgres.lookup_active_account_alias(user_id, alias)).await
-            }
         }
     }
 
@@ -1064,9 +959,6 @@ impl CentralStore {
         match self {
             Self::File(_) => Ok(AccountState::Missing),
             Self::Postgres(db) => bounded_db(db.account_by_alias_state(user_id, alias)).await,
-            Self::Dual { postgres, .. } => {
-                bounded_db(postgres.account_by_alias_state(user_id, alias)).await
-            }
         }
     }
 
@@ -1074,7 +966,6 @@ impl CentralStore {
         match self {
             Self::File(_) => Ok(Vec::new()),
             Self::Postgres(db) => bounded_db(db.list_accounts()).await,
-            Self::Dual { postgres, .. } => bounded_db(postgres.list_accounts()).await,
         }
     }
 
@@ -1082,7 +973,6 @@ impl CentralStore {
         match self {
             Self::File(_) => Ok(Vec::new()),
             Self::Postgres(db) => bounded_db(db.list_account_aliases(user_id)).await,
-            Self::Dual { postgres, .. } => bounded_db(postgres.list_account_aliases(user_id)).await,
         }
     }
 
@@ -1098,19 +988,13 @@ impl CentralStore {
             Self::Postgres(db) => {
                 bounded_db(db.record_live_session(account_id, user_id, alias, device_id)).await
             }
-            Self::Dual { postgres, .. } => {
-                bounded_db(postgres.record_live_session(account_id, user_id, alias, device_id))
-                    .await
-            }
         }
     }
 
     pub(super) async fn prune_live_sessions(&self, account_id: &str, user_id: &str) -> Result<()> {
         match self {
             Self::File(_) => Ok(()),
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => {
-                bounded_db(db.prune_live_sessions(account_id, user_id)).await
-            }
+            Self::Postgres(db) => bounded_db(db.prune_live_sessions(account_id, user_id)).await,
         }
     }
 
@@ -1118,9 +1002,6 @@ impl CentralStore {
         match self {
             Self::File(file) => file.live_session_count(account_id, window),
             Self::Postgres(db) => bounded_db(db.live_session_count(account_id, window)).await,
-            Self::Dual { postgres, .. } => {
-                bounded_db(postgres.live_session_count(account_id, window)).await
-            }
         }
     }
 
@@ -1133,34 +1014,6 @@ impl CentralStore {
         match self {
             Self::File(file) => file.acquire_lease(account_id, holder_id, ttl),
             Self::Postgres(db) => bounded_db(db.acquire_lease(account_id, holder_id, ttl)).await,
-            Self::Dual {
-                file,
-                postgres,
-                mirror_failures,
-            } => {
-                // PostgreSQL is the fencing authority in dual mode.  Mirroring
-                // to disk is useful during migration, but never grants a lease.
-                let lease = bounded_db(postgres.acquire_lease(account_id, holder_id, ttl)).await?;
-                let mirror = file.clone();
-                let lease_copy = lease.clone();
-                let result =
-                    tokio::task::spawn_blocking(move || mirror.mirror_lease(&lease_copy, ttl))
-                        .await
-                        .context("central file lease mirror task failed")?;
-                if let Err(error) = result {
-                    mirror_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    eprintln!(
-                        "{}",
-                        serde_json::json!({
-                            "operation": "central_store_mirror",
-                            "backend": "file",
-                            "stage": "acquire_lease",
-                            "reason": error.to_string(),
-                        })
-                    );
-                }
-                Ok(lease)
-            }
         }
     }
 
@@ -1181,14 +1034,13 @@ impl CentralStore {
     }
 
     /// The committed record and its evidence, for the lease-free path.
-    /// PostgreSQL mode only: dual mode keeps today's path.
     pub(in crate::central) async fn fast_token_read(
         &self,
         account_id: &str,
     ) -> Result<Option<super::fast_path::FastRead>> {
         match self {
             Self::Postgres(db) => bounded_db(db.fast_token_read(account_id)).await,
-            _ => Ok(None),
+            Self::File(_) => Ok(None),
         }
     }
 
@@ -1197,7 +1049,7 @@ impl CentralStore {
     pub(in crate::central) async fn clear_token_evidence(&self, account_id: &str) -> Result<()> {
         let db = match self {
             Self::File(_) => return Ok(()),
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => db,
+            Self::Postgres(db) => db,
         };
         bounded_db(async {
             db.client()
@@ -1219,7 +1071,7 @@ impl CentralStore {
     ) -> Result<Option<i64>> {
         let db = match self {
             Self::File(_) => return Ok(None),
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => db,
+            Self::Postgres(db) => db,
         };
         bounded_db(async {
             let row=db
@@ -1247,7 +1099,7 @@ impl CentralStore {
     ) -> Result<bool> {
         let db = match self {
             Self::File(_) => return Ok(false),
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => db,
+            Self::Postgres(db) => db,
         };
         bounded_db(async {
             Ok(db
@@ -1267,51 +1119,6 @@ impl CentralStore {
         match self {
             Self::File(file) => file.fenced_write(lease, record),
             Self::Postgres(db) => bounded_db(db.fenced_write(lease, record)).await,
-            Self::Dual {
-                file,
-                postgres,
-                mirror_failures,
-            } => {
-                let written = bounded_db(postgres.fenced_write(lease, record)).await?;
-                if written {
-                    let mirror = file.clone();
-                    let lease_copy = lease.clone();
-                    let record_copy = record.clone();
-                    let result = tokio::task::spawn_blocking(move || {
-                        mirror.fenced_write(&lease_copy, &record_copy)
-                    })
-                    .await
-                    .context("central file fenced mirror task failed")?;
-                    match result {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            mirror_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            eprintln!(
-                                "{}",
-                                serde_json::json!({
-                                    "operation": "central_store_mirror",
-                                    "backend": "file",
-                                    "stage": "fenced_write",
-                                    "reason": "fence rejected",
-                                })
-                            );
-                        }
-                        Err(error) => {
-                            mirror_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            eprintln!(
-                                "{}",
-                                serde_json::json!({
-                                    "operation": "central_store_mirror",
-                                    "backend": "file",
-                                    "stage": "fenced_write",
-                                    "reason": error.to_string(),
-                                })
-                            );
-                        }
-                    }
-                }
-                Ok(written)
-            }
         }
     }
 
@@ -1319,13 +1126,6 @@ impl CentralStore {
         match self {
             Self::File(file) => file.release_lease(lease),
             Self::Postgres(db) => bounded_db(db.release_lease(lease)).await,
-            Self::Dual { file, postgres, .. } => {
-                let released = bounded_db(postgres.release_lease(lease)).await?;
-                let mirror = file.clone();
-                let lease = lease.clone();
-                let _ = tokio::task::spawn_blocking(move || mirror.release_lease(&lease)).await;
-                Ok(released)
-            }
         }
     }
 
@@ -1338,10 +1138,6 @@ impl CentralStore {
         match self {
             Self::File(file) => file.create_enrollment(challenge, payload, ttl),
             Self::Postgres(db) => bounded_db(db.create_enrollment(challenge, payload, ttl)).await,
-            Self::Dual { file, postgres, .. } => {
-                file.create_enrollment(challenge, payload, ttl)?;
-                bounded_db(postgres.create_enrollment(challenge, payload, ttl)).await
-            }
         }
     }
 
@@ -1351,43 +1147,6 @@ impl CentralStore {
         match self {
             Self::File(file) => file.consume_enrollment(challenge),
             Self::Postgres(db) => bounded_db(db.consume_enrollment(challenge)).await,
-            Self::Dual {
-                file,
-                postgres,
-                mirror_failures,
-            } => {
-                let value = bounded_db(postgres.consume_enrollment(challenge)).await?;
-                if value.is_some() {
-                    match file.consume_enrollment(challenge) {
-                        Ok(Some(_)) => {}
-                        Ok(None) => {
-                            mirror_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            eprintln!(
-                                "{}",
-                                serde_json::json!({
-                                    "operation": "central_store_mirror",
-                                    "backend": "file",
-                                    "stage": "consume_enrollment",
-                                    "reason": "challenge missing from file mirror",
-                                })
-                            );
-                        }
-                        Err(error) => {
-                            mirror_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            eprintln!(
-                                "{}",
-                                serde_json::json!({
-                                    "operation": "central_store_mirror",
-                                    "backend": "file",
-                                    "stage": "consume_enrollment",
-                                    "reason": error.to_string(),
-                                })
-                            );
-                        }
-                    }
-                }
-                Ok(value)
-            }
         }
     }
 
@@ -1395,40 +1154,6 @@ impl CentralStore {
         match self {
             Self::File(file) => file.renew(lease, ttl),
             Self::Postgres(db) => bounded_db(db.renew(lease, ttl)).await,
-            Self::Dual {
-                file,
-                postgres,
-                mirror_failures,
-            } => {
-                let renewed = bounded_db(postgres.renew(lease, ttl)).await?;
-                if renewed {
-                    match file.renew(lease, ttl) {
-                        Ok(true) => {}
-                        Ok(false) | Err(_) => {
-                            mirror_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            eprintln!(
-                                "{}",
-                                serde_json::json!({
-                                    "operation": "central_store_mirror",
-                                    "backend": "file",
-                                    "stage": "renew",
-                                    "reason": "file lease renewal rejected",
-                                })
-                            );
-                        }
-                    }
-                }
-                Ok(renewed)
-            }
-        }
-    }
-
-    pub fn mirror_failures(&self) -> u64 {
-        match self {
-            Self::Dual {
-                mirror_failures, ..
-            } => mirror_failures.load(std::sync::atomic::Ordering::Relaxed),
-            _ => 0,
         }
     }
 }
@@ -1555,20 +1280,6 @@ impl FileStore {
                 holder_id: holder_id.into(),
                 epoch,
             })
-        })
-    }
-
-    fn mirror_lease(&self, lease: &Lease, ttl: Duration) -> Result<()> {
-        self.with_lock(|state| {
-            state.leases.insert(
-                lease.account_id.clone(),
-                FileLeaseOnDisk {
-                    holder_id: lease.holder_id.clone(),
-                    epoch: lease.epoch,
-                    expires_at: now_secs() + ttl.as_secs(),
-                },
-            );
-            Ok(())
         })
     }
 
@@ -2630,30 +2341,12 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-/// Open the configured runtime store. PostgreSQL is authoritative in phase 3;
-/// dual mode remains an explicitly acknowledged migration compatibility mode.
+/// Open the configured runtime store (file or PostgreSQL).
 pub async fn runtime_store(state: &Path, key: &Path) -> Result<CentralStore> {
-    match StoreMode::from_env()? {
-        StoreMode::File => CentralStore::from_mode(StoreMode::File, state, key).await,
-        StoreMode::Postgres => CentralStore::from_mode(StoreMode::Postgres, state, key).await,
-        StoreMode::Dual => {
-            if std::env::var("CODEXCTL_CENTRAL_DUAL_ACK").ok().as_deref() != Some("1") {
-                bail!("dual central storage requires CODEXCTL_CENTRAL_DUAL_ACK=1")
-            }
-            CentralStore::from_mode(StoreMode::Dual, state, key).await
-        }
-    }
+    CentralStore::from_env(state, key).await
 }
 
-pub async fn maybe_migrate(_state: &Path, _key: &Path) -> Result<()> {
-    match StoreMode::from_env()? {
-        StoreMode::File => Ok(()),
-        mode => bail!("prototype central server supports file storage only (requested {mode})"),
-    }
-}
-
-/// Apply the configured schema migration. This is intentionally separate from
-/// server startup while the phase 1 runtime still uses file storage.
+/// Apply the configured schema migration.
 pub async fn migrate(state: &Path, key: &Path) -> Result<()> {
     let store = CentralStore::from_env(state, key).await?;
     store.migrate().await
@@ -2835,45 +2528,30 @@ mod tests {
             .save_account(&record("removed-seat", 1))
             .await
             .unwrap();
-        let file = FileStore {
-            state: root.path().into(),
-            key,
-        };
-        file.save_account(&record("removed-seat", 1)).unwrap();
-        let CentralStore::Postgres(postgres) = &shared else {
-            unreachable!()
-        };
-        let dual = CentralStore::Dual {
-            file,
-            postgres: postgres.clone(),
-            mirror_failures: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        };
         control.execute(
             "UPDATE central_accounts SET deleted_at=clock_timestamp(),encrypted_vault=decode('00','hex') WHERE account_id='removed-seat'", &[]
         ).await.unwrap();
-        for store in [&shared, &dual] {
-            assert!(matches!(
-                store.account_state("removed-seat").await.unwrap(),
-                AccountState::Removed
-            ));
-            assert!(matches!(
-                store.account_by_alias_state("user", "seat").await.unwrap(),
-                AccountState::Removed
-            ));
-            assert!(store.load_account("removed-seat").await.unwrap().is_none());
-            assert!(
-                store
-                    .save_account(&record("removed-seat", 2))
-                    .await
-                    .err()
-                    .unwrap()
-                    .is::<AccountRemoved>()
-            );
-            assert!(matches!(
-                store.account_state("never-saved").await.unwrap(),
-                AccountState::Missing
-            ));
-        }
+        assert!(matches!(
+            shared.account_state("removed-seat").await.unwrap(),
+            AccountState::Removed
+        ));
+        assert!(matches!(
+            shared.account_by_alias_state("user", "seat").await.unwrap(),
+            AccountState::Removed
+        ));
+        assert!(shared.load_account("removed-seat").await.unwrap().is_none());
+        assert!(
+            shared
+                .save_account(&record("removed-seat", 2))
+                .await
+                .err()
+                .unwrap()
+                .is::<AccountRemoved>()
+        );
+        assert!(matches!(
+            shared.account_state("never-saved").await.unwrap(),
+            AccountState::Missing
+        ));
         control
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
             .await

@@ -1794,7 +1794,7 @@ async fn session_observation_outage_does_not_delay_tokens_and_dual_keeps_local_c
         );
         return;
     }
-    for mode in [StoreMode::Dual, StoreMode::Postgres] {
+    for mode in [StoreMode::Postgres] {
         let mut fixture = Fixture::new(Duration::from_secs(1)).await;
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         let claims = json!({"sub":"synthetic-login","iat":2000000000_u64,"exp":4102444800_u64,"https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-seat","chatgpt_plan_type":"pro"}});
@@ -1920,33 +1920,17 @@ async fn session_observation_outage_does_not_delay_tokens_and_dual_keeps_local_c
             StatusCode::OK
         );
         let account = listing.await.unwrap();
-        assert_eq!(
-            account["liveSessions"],
-            if mode == StoreMode::Dual {
-                json!(2)
-            } else {
-                Value::Null
-            }
-        );
+        assert_eq!(account["liveSessions"], Value::Null);
         assert_eq!(
             fixture.broker.failures.lock().unwrap()["live_session_failed"].count,
             4
         );
         control.batch_execute("ROLLBACK").await.unwrap();
-        assert_eq!(
-            fixture.list().await["liveSessions"],
-            if mode == StoreMode::Dual {
-                json!(2)
-            } else {
-                json!(1)
-            },
-            "a stale successful database read must preserve the Dual local lower bound"
-        );
+        assert_eq!(fixture.list().await["liveSessions"], json!(1));
         let summary = account.clone();
         let account: Account = serde_json::from_value(account).unwrap();
-        assert_eq!(
-            crate::central::remote::select_for_codex(&[account]).is_ok(),
-            mode == StoreMode::Dual,
+        assert!(
+            crate::central::remote::select_for_codex(&[account]).is_err(),
             "{summary}"
         );
         assert_eq!(fixture.token().await, StatusCode::OK);

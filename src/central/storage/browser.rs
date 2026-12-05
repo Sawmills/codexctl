@@ -201,10 +201,29 @@ impl CentralStore {
             Ok(())
         }).await
     }
+}
 
+/// True when the browser session belongs to `user_id`, has not expired, and
+/// carries a verified sign-in within the fresh-auth window (-630s..+30s).
+/// Single owner shared by browser reset and browser removal authorization.
+pub(super) async fn session_is_fresh<C: tokio_postgres::GenericClient + Sync>(
+    client: &C,
+    token_hash: &str,
+    user_id: &str,
+) -> Result<bool> {
+    Ok(client
+        .query_opt(
+            "SELECT auth_time_verified AND signed_in_at BETWEEN clock_timestamp()-interval '630 seconds' AND clock_timestamp()+interval '30 seconds' FROM browser_sessions WHERE token_hash=$1 AND user_id=$2 AND expires_at>clock_timestamp()",
+            &[&token_hash, &user_id],
+        )
+        .await?
+        .is_some_and(|row| row.get::<_, bool>(0)))
+}
+
+impl CentralStore {
     pub(super) fn browser_store(&self) -> Result<&PostgresStore> {
         match self {
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => Ok(db),
+            Self::Postgres(db) => Ok(db),
             Self::File(_) => bail!("shared browser sessions require PostgreSQL"),
         }
     }

@@ -650,7 +650,7 @@ impl CentralStore {
     /// repeating this handoff cannot release a current owner's lease.
     pub async fn confirm_legacy_owners_settled(&self) -> Result<u64> {
         let db = match self {
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => db,
+            Self::Postgres(db) => db,
             Self::File(_) => bail!("legacy lease handoff requires PostgreSQL"),
         };
         bounded_db(async {

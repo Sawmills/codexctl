@@ -211,17 +211,9 @@ async fn main() {
 }
 
 async fn execute(cli: Cli) -> anyhow::Result<()> {
-    if !matches!(
-        &cli.command,
-        Commands::Migrate { .. } | Commands::Backfill { .. }
-    ) && matches!(
-        central::storage::StoreMode::from_env()?,
-        central::storage::StoreMode::Dual
-    ) {
-        anyhow::bail!(
-            "dual runtime is migration-only; administration and serving support file or postgres mode"
-        );
-    }
+    // Reject retired/invalid storage modes before touching local state.
+    let store_mode = central::storage::StoreMode::from_env()?;
+    let postgres_mode = store_mode == central::storage::StoreMode::Postgres;
     match cli.command {
         Commands::ServiceAccount {
             command:
@@ -248,10 +240,6 @@ async fn execute(cli: Cli) -> anyhow::Result<()> {
             enable,
             disable,
         } => {
-            let postgres_mode = matches!(
-                central::storage::StoreMode::from_env()?,
-                central::storage::StoreMode::Postgres
-            );
             let central_key = if postgres_mode {
                 Some(key_file.as_deref().ok_or_else(|| {
                     anyhow::anyhow!("--key-file is required for users in postgres mode")
@@ -302,10 +290,7 @@ async fn execute(cli: Cli) -> anyhow::Result<()> {
             user,
             token_file,
         } => {
-            if matches!(
-                central::storage::StoreMode::from_env()?,
-                central::storage::StoreMode::Postgres
-            ) {
+            if postgres_mode {
                 let key_file = key_file.ok_or_else(|| {
                     anyhow::anyhow!("--key-file is required for register in postgres mode")
                 })?;
@@ -321,10 +306,7 @@ async fn execute(cli: Cli) -> anyhow::Result<()> {
             tenant,
             device,
         } => {
-            if matches!(
-                central::storage::StoreMode::from_env()?,
-                central::storage::StoreMode::Postgres
-            ) {
+            if postgres_mode {
                 let key_file = key_file.ok_or_else(|| {
                     anyhow::anyhow!("--key-file is required for revoke in postgres mode")
                 })?;
@@ -347,7 +329,7 @@ async fn execute(cli: Cli) -> anyhow::Result<()> {
             confirm_legacy_owners_settled,
         } => {
             let store = central::storage::CentralStore::from_env(&state, &key_file).await?;
-            if confirm_legacy_owners_settled && store.mode() == central::storage::StoreMode::File {
+            if confirm_legacy_owners_settled && !store.is_shared() {
                 anyhow::bail!("legacy lease handoff requires PostgreSQL");
             }
             store.migrate().await?;

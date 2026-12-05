@@ -30,10 +30,7 @@ async fn authorize(
     if !login::authority_live(tx, &caller.user, &caller.authority).await? {
         return Ok(Err("browser_sign_in_required"));
     }
-    let fresh = tx.query_one(
-        "SELECT auth_time_verified AND signed_in_at BETWEEN clock_timestamp()-interval '630 seconds' AND clock_timestamp()+interval '30 seconds' FROM browser_sessions WHERE token_hash=$1",
-        &[session],
-    ).await?.get::<_, bool>(0);
+    let fresh = super::browser::session_is_fresh(tx, session, &caller.user).await?;
     Ok(if fresh {
         Ok(())
     } else {

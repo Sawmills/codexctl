@@ -131,7 +131,7 @@ impl CentralStore {
                     Ok(result)
                 }).await?
             }
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => bounded_db(async {
+            Self::Postgres(db) => bounded_db(async {
                 // The bounded expiry pass commits separately from policy locks.
                 db.client().await?.execute(EXPIRE_SQL, &[&now]).await?;
                 let mut connection = db.admission_client().await?;

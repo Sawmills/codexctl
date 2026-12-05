@@ -190,11 +190,7 @@ pub(in crate::central) async fn status(
     headers: HeaderMap,
     body: Result<Json<AddRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
-    if broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == crate::central::storage::StoreMode::Postgres)
-    {
+    if broker.shared_store().is_some() {
         let Json(request) =
             body.map_err(|_| broker.error(StatusCode::BAD_REQUEST, "invalid_request"))?;
         let body = Ok(Json(Request {
@@ -218,11 +214,7 @@ pub(in crate::central) async fn cancel(
     headers: HeaderMap,
     body: Result<Json<AddRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
-    if broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == crate::central::storage::StoreMode::Postgres)
-    {
+    if broker.shared_store().is_some() {
         let Json(request) =
             body.map_err(|_| broker.error(StatusCode::BAD_REQUEST, "invalid_request"))?;
         let body = Ok(Json(Request {
@@ -273,11 +265,7 @@ pub(in crate::central) async fn start(
     headers: HeaderMap,
     body: Result<Json<AddRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
-    if broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == crate::central::storage::StoreMode::Postgres)
-    {
+    if broker.shared_store().is_some() {
         let Json(request) =
             body.map_err(|_| broker.error(StatusCode::BAD_REQUEST, "invalid_request"))?;
         let label = store::validate_label(request.label.as_deref().unwrap_or(""))

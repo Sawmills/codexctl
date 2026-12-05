@@ -80,11 +80,10 @@ async fn authorize<C: tokio_postgres::GenericClient + Sync>(
     if !login::authority_live(client, &caller.user, &caller.authority).await? {
         return Err(Refusal("reset_authority_ended").into());
     }
-    if let login::LoginAuthority::Browser(session) = &caller.authority {
-        let fresh=client.query_opt("SELECT auth_time_verified AND signed_in_at BETWEEN clock_timestamp()-interval '630 seconds' AND clock_timestamp()+interval '30 seconds' FROM browser_sessions WHERE token_hash=$1 AND user_id=$2 AND expires_at>clock_timestamp()", &[&session,&caller.user]).await?.is_some_and(|row|row.get::<_,bool>(0));
-        if !fresh {
-            return Err(Refusal("fresh_sign_in_required").into());
-        }
+    if let login::LoginAuthority::Browser(session) = &caller.authority
+        && !super::browser::session_is_fresh(client, session, &caller.user).await?
+    {
+        return Err(Refusal("fresh_sign_in_required").into());
     }
     Ok(())
 }

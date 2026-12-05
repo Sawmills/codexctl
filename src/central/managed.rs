@@ -13,7 +13,7 @@ use super::{
     catalog, enrollment, fast_path, relogin,
     rpc::Rpc,
     server::{Owner, TokenFailure, TokenRequest, TokenResponse},
-    storage::{CentralStore, CredentialRecord, StoreMode},
+    storage::{CentralStore, CredentialRecord},
     transport,
     vault::{self, Vault},
 };
@@ -330,6 +330,12 @@ pub(super) struct Broker {
     pub(super) registry: Option<Arc<std::sync::RwLock<RegistryState>>>,
 }
 impl Broker {
+    /// Returns the shared PostgreSQL HA store when running in shared mode,
+    /// or `None` when running on local single-host file storage.
+    pub(super) fn shared_store(&self) -> Option<&CentralStore> {
+        self.central.as_ref().filter(|store| store.is_shared())
+    }
+
     fn relay_reject(&self, reason: &'static str) {
         *self
             .relay_metrics
@@ -346,8 +352,8 @@ impl Broker {
         event: AcceptedRelayEvent,
     ) -> std::result::Result<bool, HttpError> {
         let capacity = matches!(&event, AcceptedRelayEvent::AccountCapacity(_));
-        let allowed = match self.central.as_ref() {
-            Some(store) if !matches!(store.mode(), StoreMode::File) => {
+        let allowed = match self.shared_store() {
+            Some(store) => {
                 let allowed = if capacity {
                     store.capacity_event_allowed(&device.id).await
                 } else {
@@ -360,7 +366,7 @@ impl Broker {
                     )
                 })?
             }
-            Some(_) | None => {
+            None => {
                 let mut metrics = self
                     .relay_metrics
                     .lock()
@@ -657,9 +663,7 @@ pub(super) async fn central_registry_devices_for_tenant(
 
 impl Broker {
     pub(super) fn reject_unshared_workflow(&self, reason: &'static str) -> Option<HttpError> {
-        self.central
-            .as_ref()
-            .filter(|store| store.mode() != super::storage::StoreMode::File)
+        self.shared_store()
             .map(|_| self.error(StatusCode::SERVICE_UNAVAILABLE, reason))
     }
 
@@ -682,11 +686,7 @@ impl Broker {
             return Err(self.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"));
         }
         let inventory = relogin::identity_inventory(&owner.state, &self.key, &owner.home);
-        let proof = if let Some(central) = self
-            .central
-            .as_ref()
-            .filter(|s| s.mode() == super::storage::StoreMode::Postgres)
-        {
+        let proof = if let Some(central) = self.shared_store() {
             let identities = central
                 .retained_identities()
                 .await
@@ -831,7 +831,7 @@ impl Broker {
             }
         };
         if let Some(record) = record {
-            if central.mode() == super::storage::StoreMode::Postgres {
+            if central.is_shared() {
                 reconcile_owner_from_central(self, owner, &account_id)
                     .await
                     .map_err(|error| {
@@ -883,11 +883,7 @@ impl Broker {
         );
     }
     fn on_demand_recovery(&self) -> bool {
-        !self.background_recovery
-            && self
-                .central
-                .as_ref()
-                .is_none_or(|store| store.mode() == super::storage::StoreMode::File)
+        !self.background_recovery && self.shared_store().is_none()
     }
 
     pub fn error(&self, status: StatusCode, reason: &'static str) -> HttpError {
@@ -906,11 +902,7 @@ impl Broker {
             .and_then(|h| h.strip_prefix("Bearer "))
             .ok_or_else(|| self.error(StatusCode::UNAUTHORIZED, "unauthorized"))?;
         let (devices, users) =
-            if let Some(central) = self
-                .central
-                .as_ref()
-                .filter(|central| central.mode() != super::storage::StoreMode::File)
-            {
+            if let Some(central) = self.shared_store() {
                 let hash = vault::digest(bearer.as_bytes());
                 let Some(device) = central.authorized_device(&hash).await.map_err(|_| {
                     self.error(StatusCode::SERVICE_UNAVAILABLE, "registry_unavailable")
@@ -1011,10 +1003,7 @@ impl Broker {
         }
         drop(entries);
         if let Some((id, owner)) = &selected
-            && let Some(central) = self
-                .central
-                .as_ref()
-                .filter(|store| store.mode() != super::storage::StoreMode::File)
+            && let Some(central) = self.shared_store()
         {
             let states = central
                 .account_lifecycles(std::slice::from_ref(id))
@@ -1030,10 +1019,7 @@ impl Broker {
             }
         }
         if selected.is_none()
-            && let Some(central) = self
-                .central
-                .as_ref()
-                .filter(|central| central.mode() != super::storage::StoreMode::File)
+            && let Some(central) = self.shared_store()
         {
             let record = central
                 .account_by_alias_state(user, alias)
@@ -1113,7 +1099,7 @@ pub(super) async fn stop_removed_owner(owner: &mut Owner) -> Result<()> {
 /// Refuse durable deletion without loading credentials or treating a query
 /// failure as absence. The owner keeps its journal and process evidence.
 async fn stop_if_removed(central: &CentralStore, owner: &mut Owner) -> Result<bool> {
-    if central.mode() == super::storage::StoreMode::File {
+    if !central.is_shared() {
         return Ok(false);
     }
     let id = account_key(&owner.vault.user, &owner.vault.alias);
@@ -1132,11 +1118,7 @@ async fn reconcile_owner_from_central(
     owner: &mut Owner,
     account_id: &str,
 ) -> Result<bool, HttpError> {
-    let Some(central) = broker
-        .central
-        .as_ref()
-        .filter(|central| central.mode() != super::storage::StoreMode::File)
-    else {
+    let Some(central) = broker.shared_store() else {
         return Ok(false);
     };
     let record = match central
@@ -1167,7 +1149,7 @@ async fn reconcile_owner_from_central(
         .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed"))?;
     // A committed renewal is positive evidence that a prior local rejection is
     // obsolete, even if another replica has since advanced the credential revision.
-    let renewed = central.mode() == super::storage::StoreMode::Postgres
+    let renewed = central.is_shared()
         && committed.verified
         && !committed.import_rejected
         && record.revision > shared_revision
@@ -1181,7 +1163,7 @@ async fn reconcile_owner_from_central(
             .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed"))?;
         return Ok(false);
     }
-    if central.mode() == super::storage::StoreMode::Postgres {
+    if central.is_shared() {
         let identities = central
             .retained_identities()
             .await
@@ -1439,11 +1421,7 @@ pub(super) async fn account_catalog(
     user: &str,
     freshness: catalog::Freshness,
 ) -> Result<Vec<Account>, HttpError> {
-    if let Some(central) = broker
-        .central
-        .as_ref()
-        .filter(|store| store.mode() != super::storage::StoreMode::File)
-    {
+    if let Some(central) = broker.shared_store() {
         let aliases = central
             .list_account_aliases(user)
             .await
@@ -1499,11 +1477,7 @@ pub(super) async fn account_catalog(
     // Borrowed entries count too: a borrower with no owned account can still
     // list a healthy loan while an unrelated account awaits recovery.
     let mut shared_revisions = BTreeMap::<String, i64>::new();
-    if let Some(central) = broker
-        .central
-        .as_ref()
-        .filter(|store| store.mode() != super::storage::StoreMode::File)
-    {
+    if let Some(central) = broker.shared_store() {
         let ids = owners
             .iter()
             .map(|(id, _, _)| id.clone())
@@ -1531,7 +1505,7 @@ pub(super) async fn account_catalog(
                 Some(super::storage::AccountState::Active(revision)) => {
                     // Only pure PostgreSQL mode runs multi-replica HA with shared
                     // renewal proof; keep Dual mode on its existing token-path sync.
-                    if central.mode() == super::storage::StoreMode::Postgres {
+                    if central.is_shared() {
                         shared_revisions.insert(entry.0.clone(), *revision);
                     }
                     active.push(entry);
@@ -1650,20 +1624,13 @@ pub(super) async fn account_catalog(
                 drop(current);
             }
             summary.live_sessions = Some(broker.activity.live_sessions(&account, 10 * 60));
-            if let Some(central) = broker.central.as_ref()
-                && central.mode() != super::storage::StoreMode::File
-            {
+            if let Some(central) = broker.shared_store() {
                 match central
                     .live_session_count(&key, std::time::Duration::from_secs(10 * 60))
                     .await
                 {
                     Ok(count) => {
-                        summary.live_sessions =
-                            Some(if central.mode() == super::storage::StoreMode::Dual {
-                                count.max(summary.live_sessions.unwrap_or(0))
-                            } else {
-                                count
-                            });
+                        summary.live_sessions = Some(count);
                     }
                     Err(error) => {
                         broker.record_failure(
@@ -1672,9 +1639,7 @@ pub(super) async fn account_catalog(
                             StatusCode::SERVICE_UNAVAILABLE,
                         );
                         eprintln!("central live session count: {error:#}");
-                        if central.mode() == super::storage::StoreMode::Postgres {
-                            summary.live_sessions = None;
-                        }
+                        summary.live_sessions = None;
                     }
                 }
             }
@@ -1765,11 +1730,7 @@ impl Broker {
         // Admission audits every local journal, including possible identity
         // changes. Refuse an unstable inventory instead of holding imports
         // while waiting for native work; existing accounts can still serve.
-        let owner = if self
-            .central
-            .as_ref()
-            .is_some_and(|central| central.mode() != super::storage::StoreMode::File)
-        {
+        let owner = if self.shared_store().is_some() {
             owner
                 .try_lock()
                 .map_err(|_| self.error(StatusCode::SERVICE_UNAVAILABLE, "refresh_in_progress"))?
@@ -1819,10 +1780,7 @@ impl Broker {
         {
             return Err(self.error(StatusCode::CONFLICT, "alias_renamed"));
         }
-        if let Some(central) = self
-            .central
-            .as_ref()
-            .filter(|s| s.mode() == super::storage::StoreMode::Postgres)
+        if let Some(central) = self.shared_store()
             && central
                 .renamed_alias(user, &input.alias)
                 .await
@@ -1832,11 +1790,7 @@ impl Broker {
             return Err(self.error(StatusCode::CONFLICT, "alias_renamed"));
         }
         let id = resolved.unwrap_or_else(|| account_key(user, &input.alias));
-        if let Some(central) = self
-            .central
-            .as_ref()
-            .filter(|s| s.mode() == super::storage::StoreMode::Postgres)
-        {
+        if let Some(central) = self.shared_store() {
             central
                 .check_import_identity(&id, &input.auth)
                 .await
@@ -1943,11 +1897,7 @@ impl Broker {
             }
         }
         let identities =
-            if let Some(central) = self
-                .central
-                .as_ref()
-                .filter(|s| s.mode() == super::storage::StoreMode::Postgres)
-            {
+            if let Some(central) = self.shared_store() {
                 Some(central.retained_identities().await.map_err(|_| {
                     self.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed")
                 })?)
@@ -2012,10 +1962,7 @@ impl Broker {
             if owner.vault.verified
                 && owner.available
                 && !admission.quarantine_repair
-                && self
-                    .central
-                    .as_ref()
-                    .is_none_or(|central| central.mode() == super::storage::StoreMode::File)
+                && self.shared_store().is_none()
             {
                 // A retained proof owns the grant, but cannot establish current
                 // routing or billing eligibility after a restart or policy change.
@@ -2048,11 +1995,7 @@ impl Broker {
                     self.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed")
                 })?;
             }
-            if self
-                .central
-                .as_ref()
-                .is_some_and(|central| central.mode() != super::storage::StoreMode::File)
-            {
+            if self.shared_store().is_some() {
                 // Requests may already hold this Arc while waiting for imports.
                 // Retire it before replacement so an orphan cannot reenter the
                 // holder's lease or be reopened by an older recovery task.
@@ -2189,11 +2132,7 @@ async fn devices(
     headers: HeaderMap,
 ) -> Result<Json<Value>, HttpError> {
     let current = broker.authorize(&headers).await?;
-    let devices = if let Some(central) = broker
-        .central
-        .as_ref()
-        .filter(|central| central.mode() != super::storage::StoreMode::File)
-    {
+    let devices = if let Some(central) = broker.shared_store() {
         central_registry_devices_for_tenant(central, &current.tenant)
             .await
             .map_err(|_| broker.error(StatusCode::SERVICE_UNAVAILABLE, "registry_unavailable"))?
@@ -2255,11 +2194,7 @@ pub(super) async fn revoke_machine(
         reason,
         alias: None,
     };
-    if let Some(central) = broker
-        .central
-        .as_ref()
-        .filter(|central| central.mode() != super::storage::StoreMode::File)
-    {
+    if let Some(central) = broker.shared_store() {
         return central
             .revoke_machine(tenant, user, id, audit)
             .await
@@ -2445,7 +2380,7 @@ async fn hydrate_accounts(
     central: &CentralStore,
 ) -> Result<std::collections::BTreeSet<String>> {
     let mut quarantined = std::collections::BTreeSet::new();
-    let identities = if central.mode() == super::storage::StoreMode::Postgres {
+    let identities = if central.is_shared() {
         Some(central.retained_identities().await?)
     } else {
         None
@@ -2973,7 +2908,7 @@ pub async fn serve(
     let holder = instance_holder_id();
     let browser_sessions_available = match central
         .as_ref()
-        .filter(|s| s.mode() == StoreMode::Postgres && sso.is_some())
+        .filter(|s| s.is_shared() && sso.is_some())
     {
         Some(store) => match store.browser_sessions_ready().await {
             Ok(available) => available,

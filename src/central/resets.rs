@@ -170,11 +170,7 @@ pub(super) async fn list(
     State(broker): State<Broker>,
     headers: HeaderMap,
 ) -> Result<Response, super::managed::HttpError> {
-    if broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == super::storage::StoreMode::Postgres)
-    {
+    if broker.shared_store().is_some() {
         return shared::list(&broker, &headers).await;
     }
     if let Some(error) = broker.reject_unshared_workflow("reset_unavailable") {
@@ -292,11 +288,7 @@ async fn redeem(
     headers: HeaderMap,
     body: Result<Json<Redemption>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, super::managed::HttpError> {
-    if broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == super::storage::StoreMode::Postgres)
-    {
+    if broker.shared_store().is_some() {
         let device = broker.authorize(&headers).await?;
         let Json(request) =
             body.map_err(|_| broker.error(StatusCode::BAD_REQUEST, "invalid_request"))?;

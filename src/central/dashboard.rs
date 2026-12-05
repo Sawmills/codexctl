@@ -99,11 +99,7 @@ async fn snapshot(
     for account in &mut accounts {
         account.advance_usage_age(elapsed(&sampled_at));
     }
-    let devices = if let Some(central) = broker
-        .central
-        .as_ref()
-        .filter(|s| s.mode() == super::storage::StoreMode::Postgres)
-    {
+    let devices = if let Some(central) = broker.shared_store() {
         central.browser_devices("sawmills", &user).await
     } else {
         vault::devices(&broker.state)
@@ -368,11 +364,7 @@ async fn landing(
     content: String,
 ) -> Result<Response, HttpError> {
     // Session lookup is optional on the public page. Only an enabled identity redirects.
-    let sessions_usable = broker.browser_sessions_available
-        && broker
-            .central
-            .as_ref()
-            .is_none_or(|s| s.mode() != super::storage::StoreMode::Dual);
+    let sessions_usable = broker.browser_sessions_available;
     if sessions_usable
         && matches!(
             enrollment::browser_user(&broker, &headers).await,

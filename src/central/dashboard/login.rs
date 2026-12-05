@@ -59,11 +59,7 @@ pub(super) struct Input {
 }
 
 pub(super) async fn caller(broker: &Broker, headers: &HeaderMap) -> Result<Caller, HttpError> {
-    if !broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == crate::central::storage::StoreMode::Postgres)
-    {
+    if broker.shared_store().is_none() {
         return Err(broker.error(StatusCode::NOT_FOUND, "dashboard_login_unavailable"));
     }
     let user = enrollment::browser_user(broker, headers)

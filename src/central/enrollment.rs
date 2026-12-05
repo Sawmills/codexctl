@@ -273,23 +273,13 @@ fn dashboard_sso(broker: &Broker) -> Result<&Sso, HttpError> {
             "browser_sessions_unavailable",
         ));
     }
-    if broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == super::storage::StoreMode::Dual)
-    {
-        return Err(broker.error(StatusCode::SERVICE_UNAVAILABLE, "enrollment_unavailable"));
-    }
     broker
         .sso
         .as_deref()
         .ok_or_else(|| broker.error(StatusCode::SERVICE_UNAVAILABLE, "sso_unavailable"))
 }
 fn shared_dashboard(broker: &Broker) -> Option<&super::storage::CentralStore> {
-    broker
-        .central
-        .as_ref()
-        .filter(|s| s.mode() == super::storage::StoreMode::Postgres)
+    broker.shared_store()
 }
 fn shared_pkce_verifier(broker: &Broker, state: &str) -> Result<PkceCodeVerifier, HttpError> {
     let key = vault::private_read(&broker.key)
@@ -1010,13 +1000,6 @@ pub(super) async fn browser_user(
             StatusCode::SERVICE_UNAVAILABLE,
             "browser_sessions_unavailable",
         ));
-    }
-    if broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == super::storage::StoreMode::Dual)
-    {
-        return Err(broker.error(StatusCode::SERVICE_UNAVAILABLE, "enrollment_unavailable"));
     }
     let Some(sso) = broker.sso.as_deref() else {
         return Ok(None);

@@ -906,11 +906,7 @@ pub(super) async fn token(
         None => broker.owner(&device, alias).await?,
     };
     let policy = fast_path::Policy::configured();
-    let vault_fast = policy == fast_path::Policy::Vault
-        && broker
-            .central
-            .as_ref()
-            .is_some_and(|central| central.mode() == StoreMode::Postgres);
+    let vault_fast = policy == fast_path::Policy::Vault && broker.shared_store().is_some();
     // Canary reads must see a local fence as a refusal, never a reason to
     // initialize native during on-demand recovery.
     if !vault_fast && broker.on_demand_recovery() {
@@ -950,11 +946,7 @@ pub(super) async fn token(
     }
     // The fast path and the lease wait run only behind the flag, in
     // PostgreSQL mode. Dual and file mode keep today's path.
-    let fast_on = (fast_path::enabled() || vault_fast)
-        && broker
-            .central
-            .as_ref()
-            .is_some_and(|central| central.mode() == crate::central::storage::StoreMode::Postgres);
+    let fast_on = (fast_path::enabled() || vault_fast) && broker.shared_store().is_some();
     // The account, user, and alias the committed row must carry.
     let (fast_account, fast_user, fast_alias) = match borrowed.as_ref() {
         Some(borrowed) => (
@@ -1030,9 +1022,7 @@ pub(super) async fn token(
         let busy = Arc::new(StdMutex::new(None::<(String, i64)>));
         let busy_slot = busy.clone();
         let attempt = tokio::spawn(async move {
-        let admission = async { if worker
-            .central.as_ref()
-            .is_some_and(|central| central.mode() != crate::central::storage::StoreMode::File)
+        let admission = async { if worker.shared_store().is_some()
         {
             loop {
                 let imports = worker.imports.lock().await;
@@ -1074,10 +1064,7 @@ pub(super) async fn token(
             None => {}
         }
         let account_id = account_key(&owner.vault.user, &owner.vault.alias);
-        if worker
-            .central
-            .as_ref()
-            .is_some_and(|central| central.mode() != crate::central::storage::StoreMode::File)
+        if worker.shared_store().is_some()
         {
             reconcile_owner_from_central(&worker, &mut owner, &account_id).await?;
         }
@@ -1150,7 +1137,7 @@ pub(super) async fn token(
                     // A lease loser drops its locks and permit and waits for
                     // the holder outside this task. It counts no failure yet.
                     if fast_path::enabled()
-                        && central.mode() == crate::central::storage::StoreMode::Postgres
+                        && central.is_shared()
                         && central
                             .lease_held_elsewhere(&account_id, &worker.holder_id)
                             .await
@@ -1172,10 +1159,7 @@ pub(super) async fn token(
             None
         };
         let reconciled = if lease.is_some()
-            && worker
-                .central
-                .as_ref()
-                .is_some_and(|central| central.mode() != crate::central::storage::StoreMode::File)
+            && worker.shared_store().is_some()
         {
             match reconcile_owner_from_central(&worker, &mut owner, &account_id).await {
                 Ok(changed) => changed,
@@ -1653,11 +1637,7 @@ pub(super) async fn token(
         session_id.clone(),
         account_id.clone(),
     );
-    if let Some(central) = broker
-        .central
-        .clone()
-        .filter(|store| store.mode() != crate::central::storage::StoreMode::File)
-    {
+    if let Some(central) = broker.shared_store().cloned() {
         match broker.session_writes.clone().try_acquire_owned() {
             Ok(permit) => {
                 let worker = broker.clone();
@@ -1807,11 +1787,7 @@ impl Broker {
         mut owner: tokio::sync::OwnedMutexGuard<Owner>,
         state: PathBuf,
     ) -> Result<Account, HttpError> {
-        let verification_lease = if let Some(central) = self
-            .central
-            .as_ref()
-            .filter(|store| store.mode() != crate::central::storage::StoreMode::File)
-        {
+        let verification_lease = if let Some(central) = self.shared_store() {
             self.ensure_owner_record(&mut owner)
                 .await
                 .map_err(|error| self.storage_admission_failure(error))?;
@@ -1918,11 +1894,7 @@ impl Broker {
             }
             // The imports guard was acquired before the new Owner guard.
             let inventory = relogin::identity_inventory(&owner.state, &self.key, &owner.home);
-            let proof = if let Some(central) = self
-                .central
-                .as_ref()
-                .filter(|s| s.mode() == crate::central::storage::StoreMode::Postgres)
-            {
+            let proof = if let Some(central) = self.shared_store() {
                 let identities = central.retained_identities().await.map_err(|_| {
                     self.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed")
                 })?;
@@ -2309,10 +2281,7 @@ async fn recover_owners(broker: &Broker, requested: Option<Arc<Mutex<Owner>>>) {
                 if on_demand {
                     owner.retry_started = Some(owner.retry_clock_now());
                 }
-                let identities = if let Some(central) = central
-                    .as_ref()
-                    .filter(|s| s.mode() == crate::central::storage::StoreMode::Postgres)
-                {
+                let identities = if let Some(central) = central.as_ref().filter(|s| s.is_shared()) {
                     central.retained_identities().await.map(Some)
                 } else {
                     Ok(None)

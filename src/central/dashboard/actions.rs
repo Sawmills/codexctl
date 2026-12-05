@@ -96,11 +96,7 @@ pub(super) fn render(
     headers: &HeaderMap,
     snapshot: &super::Snapshot,
 ) -> Result<String, HttpError> {
-    let token = if broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == crate::central::storage::StoreMode::Postgres)
-    {
+    let token = if broker.shared_store().is_some() {
         let session = enrollment::browser_session_token(broker, headers)
             .ok_or_else(|| broker.error(StatusCode::UNAUTHORIZED, "browser_sign_in_required"))?;
         Some(URL_SAFE_NO_PAD.encode(form_mac(broker, session)?.finalize().into_bytes()))
@@ -163,10 +159,7 @@ pub(super) async fn sign_out(
     headers: HeaderMap,
     input: Result<Form<SignOutForm>, axum::extract::rejection::FormRejection>,
 ) -> Result<Response, HttpError> {
-    if broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == crate::central::storage::StoreMode::Postgres)
+    if broker.shared_store().is_some()
         && enrollment::browser_session_token(&broker, &headers).is_some()
     {
         let input = input.ok();
@@ -186,16 +179,12 @@ async fn run_revoke(
 ) -> Result<Response, HttpError> {
     let user = check_request(broker, headers, input.form_token.as_deref()).await?;
     let attempt = vault::digest(&enrollment::random_bytes());
-    let central = broker
-        .central
-        .as_ref()
-        .filter(|s| s.mode() == crate::central::storage::StoreMode::Postgres)
-        .ok_or_else(|| {
-            broker.error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "dashboard_actions_unavailable",
-            )
-        })?;
+    let central = broker.shared_store().ok_or_else(|| {
+        broker.error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dashboard_actions_unavailable",
+        )
+    })?;
     let session = enrollment::browser_session_token(broker, headers)
         .ok_or_else(|| broker.error(StatusCode::UNAUTHORIZED, "browser_sign_in_required"))?;
     let signed_in_at = match central.browser_session_signed_in_at(session).await {
