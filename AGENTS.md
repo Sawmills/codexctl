@@ -12,12 +12,12 @@
 - `GLOSSARY.md` is the domain glossary. Use its terms in code, docs, PRs, and reports.
 - `CODING_STANDARDS.md` defines the independent review and deep-module standards.
 - `docs/adr/` records architecture decisions.
-- `src/main.rs` is the `codexctl` CLI binary entry point; `src/bin/codexctl-central.rs` is the account-server binary entry point.
-- `src/lib.rs` is the library entry point.
-- `src/commands/` contains CLI command implementations (`codex`, `exec`, `login`, `save`, `status`, `switch`, `use_profile`, `doctor`, `rate`, `resets`, `remove`, `label`, `list`, `whoami`, `adopt`, `daemon_sync`, `completions`).
-- `src/store.rs`, `src/config.rs`, `src/profile.rs`, `src/api.rs`, `src/daemon.rs`, `src/outcomes.rs`, `src/state_cap.rs`, and `src/status*.rs` contain local profile storage, OpenAI API, Codex daemon, state-cap, and status logic.
-- `src/central/` contains the account server (PostgreSQL HA & file storage, refresh owners, enrollment, web dashboard, loans, login renewal, resets, native helper, and client/remote modules).
-- `src/relay/` contains the local HTTP/SSE proxy relay, capacity/429 policy, identity verification, routing, evidence store, and CPU watchdog.
+- `src/main.rs` is the thin `codexctl` binary entry point delegating to `src/cli.rs`; `src/bin/codexctl-central.rs` is the account-server binary entry point.
+- `src/lib.rs` is the library entry point (with internal CLI/daemon/relay helpers kept `pub(crate)`).
+- `src/commands/` contains CLI command implementations (`codex/`, `exec`, `login`, `save`, `status`, `switch`, `use_profile`, `doctor`, `rate`, `resets`, `remove`, `label`, `list`, `whoami`, `adopt`, `daemon_sync`, `completions`).
+- `src/store.rs`, `src/config.rs`, `src/profile.rs`, `src/api.rs`, `src/ansi.rs`, `src/daemon.rs`, `src/outcomes.rs`, `src/state_cap.rs`, and `src/status*.rs` contain local profile storage, OpenAI API, ANSI sanitization, Codex daemon, state-cap, and status logic.
+- `src/central/` contains the account server (`AccountServer`, `RefreshOwner` in `owner.rs`, `relay_ingest.rs`, PostgreSQL HA & file storage, enrollment, web dashboard, loans, login renewal, resets, `native/` helper, and `remote/` client modules).
+- `src/relay/` contains the local HTTP/SSE proxy relay (`sse.rs`, `sanitize.rs`, `policy.rs`, `routing.rs`, `identity.rs`, `terminal.rs`, and `watchdog.rs`).
 - `tests/` contains integration, CLI, profile, exec, relay, capacity, state-cap, account-server, and real-PostgreSQL HA test suites.
 - `docs/superpowers/plans/` retains linked B33 and SSO cutover runbooks.
 
