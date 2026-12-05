@@ -367,7 +367,7 @@ fn server_relogin_rejects_and_retains_another_login_in_the_same_workspace() {
 }
 
 #[test]
-fn hq_same_device_resumes_but_other_devices_cannot_read_or_cancel() {
+fn same_device_resumes_but_other_devices_cannot_read_or_cancel() {
     let mut server = Server::start();
     assert!(
         server

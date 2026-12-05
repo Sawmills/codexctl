@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn b29_unknown_session_count_does_not_invalidate_verified_usage() {
+fn unknown_session_count_does_not_invalidate_verified_usage() {
     let account: central::managed::Account = serde_json::from_value(json!({
         "userId":"synthetic-user", "alias":"seat", "accountId":"workspace", "plan":"pro",
         "billingClass":"rate_limited", "primaryUsed":20.0, "secondaryUsed":30.0,
@@ -16,7 +16,7 @@ fn b29_unknown_session_count_does_not_invalidate_verified_usage() {
 }
 
 #[test]
-fn b29_host_connection_keeps_legacy_schema_after_refresh() {
+fn host_connection_keeps_legacy_schema_after_refresh() {
     let server = Server::start();
     server.import(&server.amir, "host", "login", "seat");
     let home = server.connected_home();

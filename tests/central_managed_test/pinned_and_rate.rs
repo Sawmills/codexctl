@@ -642,7 +642,7 @@ else:
 }
 
 #[test]
-fn b21_lane_account_launch_pins_one_child_without_switching_the_host() {
+fn lane_account_launch_pins_one_child_without_switching_the_host() {
     use std::os::unix::fs::PermissionsExt;
     let server = Server::start();
     server.import(&server.amir, "host", "host-login", "host-seat");
@@ -829,7 +829,7 @@ sys.exit(23)
 }
 
 #[test]
-fn b21_rate_reads_a_fixture_database_without_writing_it_or_inventing_token_rates() {
+fn rate_reads_a_fixture_database_without_writing_it_or_inventing_token_rates() {
     let server = Server::start();
     store::atomic_write(&server.root.path().join("mode"), b"rate-distinct-reset").unwrap();
     server.import(
@@ -912,7 +912,7 @@ db.close()
 }
 
 #[test]
-fn b30_lane_account_scopes_billing_consent_and_allows_approved_exhaustion() {
+fn lane_account_scopes_billing_consent_and_allows_approved_exhaustion() {
     use std::os::unix::fs::PermissionsExt;
     for (mode, plan, allow_billing, message) in [
         ("open-spend-cap", "business", false, "--allow-billing"),
@@ -1019,7 +1019,7 @@ pathlib.Path(os.environ['B21_CAPTURE']).touch()
 }
 
 #[test]
-fn b21_rate_reads_wal_and_keeps_ambiguous_or_missing_process_evidence_unattributed() {
+fn rate_reads_wal_and_keeps_ambiguous_or_missing_process_evidence_unattributed() {
     let server = Server::start();
     store::atomic_write(&server.root.path().join("mode"), b"status-reset").unwrap();
     server.import(&server.amir, "first", "first-login", "first-seat");
@@ -1078,13 +1078,13 @@ fn b21_rate_reads_wal_and_keeps_ambiguous_or_missing_process_evidence_unattribut
     drop(db);
 }
 
-struct B21Lane {
+struct PinnedLane {
     launcher: std::process::Child,
     child_pid: i32,
     connection: std::path::PathBuf,
 }
 
-impl B21Lane {
+impl PinnedLane {
     fn start(home: &std::path::Path, name: &str) -> Self {
         Self::start_with_mode(home, name, false)
     }
@@ -1167,7 +1167,7 @@ while True: time.sleep(0.1)
     }
 }
 
-impl Drop for B21Lane {
+impl Drop for PinnedLane {
     fn drop(&mut self) {
         let _ = self.launcher.kill();
         let _ = self.launcher.wait();
@@ -1184,8 +1184,8 @@ fn nested_helpers_refuse_mismatched_and_expired_server_launch_pins() {
     server.import(&server.amir, "lane", "lane-login", "lane-seat");
     let home = server.connected_home();
     assert!(server.cli(home.path(), &["use", "host"]).status.success());
-    let mut first = B21Lane::start(home.path(), "first");
-    let mut second = B21Lane::start(home.path(), "second");
+    let mut first = PinnedLane::start(home.path(), "first");
+    let mut second = PinnedLane::start(home.path(), "second");
     let helper =
         |args: &[&str], alias: Option<&str>, pin: Option<&std::path::Path>, local: bool| {
             let mut command = Command::new(env!("CARGO_BIN_EXE_codexctl"));
@@ -1271,12 +1271,12 @@ fn nested_helpers_refuse_mismatched_and_expired_server_launch_pins() {
 }
 
 #[test]
-fn b21_signals_remove_launch_approval_and_reap_the_child() {
+fn signals_remove_launch_approval_and_reap_the_child() {
     let server = Server::start();
     server.import(&server.amir, "lane", "lane-login", "lane-seat");
     let home = server.connected_home();
     for signal in [libc::SIGHUP, libc::SIGTERM] {
-        let mut lane = B21Lane::start(home.path(), &format!("ready-{signal}"));
+        let mut lane = PinnedLane::start(home.path(), &format!("ready-{signal}"));
         let status = lane.signal_and_wait(signal);
         assert!(
             !lane.connection.parent().unwrap().exists(),
@@ -1292,11 +1292,11 @@ fn b21_signals_remove_launch_approval_and_reap_the_child() {
 }
 
 #[test]
-fn b21_launch_and_disconnect_sweep_orphans_but_keep_live_lanes() {
+fn launch_and_disconnect_sweep_orphans_but_keep_live_lanes() {
     let server = Server::start();
     server.import(&server.amir, "lane", "lane-login", "lane-seat");
     let home = server.connected_home();
-    let mut orphan = B21Lane::start(home.path(), "orphan");
+    let mut orphan = PinnedLane::start(home.path(), "orphan");
     orphan.signal_and_wait(libc::SIGKILL);
     assert!(orphan.connection.exists());
     let output = server.cli(
@@ -1311,9 +1311,9 @@ fn b21_launch_and_disconnect_sweep_orphans_but_keep_live_lanes() {
         !output.status.success(),
         "orphaned approval remained usable"
     );
-    let mut live = B21Lane::start(home.path(), "live");
+    let mut live = PinnedLane::start(home.path(), "live");
     assert!(!orphan.connection.parent().unwrap().exists());
-    let mut second = B21Lane::start(home.path(), "second");
+    let mut second = PinnedLane::start(home.path(), "second");
     assert!(live.connection.exists(), "sweep removed a live lane");
     second.signal_and_wait(libc::SIGKILL);
     let disconnected = server.cli(home.path(), &["disconnect"]);
@@ -1331,12 +1331,12 @@ fn b21_launch_and_disconnect_sweep_orphans_but_keep_live_lanes() {
 }
 
 #[test]
-fn b21_signal_reaps_child_even_when_cleanup_fails() {
+fn signal_reaps_child_even_when_cleanup_fails() {
     use std::os::unix::fs::PermissionsExt;
     let server = Server::start();
     server.import(&server.amir, "lane", "lane-login", "lane-seat");
     let home = server.connected_home();
-    let mut lane = B21Lane::start(home.path(), "cleanup-failure");
+    let mut lane = PinnedLane::start(home.path(), "cleanup-failure");
     let directory = lane.connection.parent().unwrap().to_owned();
     std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
     let status = lane.signal_and_wait(libc::SIGTERM);
@@ -1363,7 +1363,7 @@ fn b21_signal_reaps_child_even_when_cleanup_fails() {
 }
 
 #[test]
-fn b21b_rate_attributes_declared_five_hour_and_weekly_windows() {
+fn rate_attributes_declared_five_hour_and_weekly_windows() {
     let server = Server::start();
     store::atomic_write(&server.root.path().join("mode"), b"rate-distinct-reset").unwrap();
     server.import(&server.amir, "standard", "standard-login", "standard-seat");
@@ -1431,7 +1431,7 @@ fn b21b_rate_attributes_declared_five_hour_and_weekly_windows() {
 }
 
 #[test]
-fn b21d_rate_lists_every_server_account_without_traffic_or_a_log_database() {
+fn rate_lists_every_server_account_without_traffic_or_a_log_database() {
     let server = Server::start();
     server.import(&server.amir, "idle-a", "login-a", "seat-a");
     server.import(&server.amir, "idle-b", "login-b", "seat-b");
@@ -1469,13 +1469,13 @@ fn b21d_rate_lists_every_server_account_without_traffic_or_a_log_database() {
 }
 
 #[test]
-fn b21d_rate_keeps_live_launch_and_host_ownership_without_responses() {
+fn rate_keeps_live_launch_and_host_ownership_without_responses() {
     let server = Server::start();
     server.import(&server.amir, "host", "host-login", "host-seat");
     server.import(&server.amir, "lane", "lane-login", "lane-seat");
     let home = server.connected_home();
     assert!(server.cli(home.path(), &["use", "host"]).status.success());
-    let mut lane = B21Lane::start(home.path(), "ownership-ready");
+    let mut lane = PinnedLane::start(home.path(), "ownership-ready");
     // A real, idle process named codex, with the same host environment.
     let plain_bin = home.path().join("plain");
     std::fs::create_dir(&plain_bin).unwrap();
@@ -1561,7 +1561,7 @@ fn b21d_rate_keeps_live_launch_and_host_ownership_without_responses() {
 }
 
 #[test]
-fn b21d_log_ownership_requires_a_live_process_and_evidence_from_its_lifetime() {
+fn log_ownership_requires_a_live_process_and_evidence_from_its_lifetime() {
     let server = Server::start();
     store::atomic_write(&server.root.path().join("mode"), b"status-reset").unwrap();
     server.import(&server.amir, "legacy", "legacy-login", "legacy-seat");
@@ -1654,7 +1654,7 @@ fn b21d_log_ownership_requires_a_live_process_and_evidence_from_its_lifetime() {
 }
 
 #[test]
-fn b21d_rate_waits_for_a_launch_to_finish_creating_its_owner_lock() {
+fn rate_waits_for_a_launch_to_finish_creating_its_owner_lock() {
     let server = Server::start();
     server.import(&server.amir, "lane", "lane-login", "lane-seat");
     let home = server.connected_home();
@@ -1699,13 +1699,13 @@ fn b21d_rate_waits_for_a_launch_to_finish_creating_its_owner_lock() {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn b21d_rate_warns_and_keeps_launch_ownership_when_ps_is_unavailable() {
+fn rate_warns_and_keeps_launch_ownership_when_ps_is_unavailable() {
     check_rate_with_unavailable_ps(true);
 }
 
 #[test]
 #[cfg(not(target_os = "linux"))]
-fn b21d_rate_warns_without_claiming_the_launcher_when_ps_is_unavailable() {
+fn rate_warns_without_claiming_the_launcher_when_ps_is_unavailable() {
     check_rate_with_unavailable_ps(false);
 }
 
@@ -1714,7 +1714,7 @@ fn check_rate_with_unavailable_ps(expect_child: bool) {
     let server = Server::start();
     server.import(&server.amir, "lane", "lane-login", "lane-seat");
     let home = server.connected_home();
-    let mut lane = B21Lane::start(home.path(), "ps-missing-ready");
+    let mut lane = PinnedLane::start(home.path(), "ps-missing-ready");
     let bin = home.path().join("broken-bin");
     std::fs::create_dir(&bin).unwrap();
     store::atomic_write(
@@ -1873,7 +1873,7 @@ fn dashboard_review_landing_readiness_matches_ready_endpoint() {
 }
 
 #[test]
-fn b29_automatic_launch_rejects_overrides_before_token_delivery() {
+fn automatic_launch_rejects_overrides_before_token_delivery() {
     let server = Server::start();
     server.import(&server.amir, "host", "login", "seat");
     let home = server.connected_home();
@@ -1904,7 +1904,7 @@ fn b29_automatic_launch_rejects_overrides_before_token_delivery() {
 }
 
 #[test]
-fn b29_catalog_counts_launches_and_scopes_session_ids_to_machines() {
+fn catalog_counts_launches_and_scopes_session_ids_to_machines() {
     let server = Server::start();
     server.import(&server.amir, "seat", "login", "workspace");
     let other_file = server.root.path().join("other.token");
@@ -1975,13 +1975,14 @@ fn session_header_is_bounded_before_token_delivery() {
 }
 
 #[test]
-fn b29_automatic_signals_remove_launch_approval_and_reap_child() {
+fn automatic_signals_remove_launch_approval_and_reap_child() {
     let server = Server::start();
     server.import(&server.amir, "lane", "login", "seat");
     let home = server.connected_home();
     assert!(server.cli(home.path(), &["use", "lane"]).status.success());
     for signal in [libc::SIGHUP, libc::SIGTERM] {
-        let mut lane = B21Lane::start_with_mode(home.path(), &format!("automatic-{signal}"), true);
+        let mut lane =
+            PinnedLane::start_with_mode(home.path(), &format!("automatic-{signal}"), true);
         let status = lane.signal_and_wait(signal);
         assert!(
             !lane.connection.parent().unwrap().exists(),
@@ -1997,16 +1998,16 @@ fn b29_automatic_signals_remove_launch_approval_and_reap_child() {
 }
 
 #[test]
-fn b29_automatic_recovery_keeps_arguments_and_closes_each_private_launch() {
-    b29_recovery_scenario(false);
+fn automatic_recovery_keeps_arguments_and_closes_each_private_launch() {
+    automatic_recovery_scenario(false);
 }
 
 #[test]
-fn b29_signal_during_recovery_prevents_another_child() {
-    b29_recovery_scenario(true);
+fn signal_during_recovery_prevents_another_child() {
+    automatic_recovery_scenario(true);
 }
 
-fn b29_recovery_scenario(interrupt: bool) {
+fn automatic_recovery_scenario(interrupt: bool) {
     use std::os::unix::fs::PermissionsExt;
     let server = Server::start();
     server.import(&server.amir, "host", "host-login", "host-seat");
@@ -2138,7 +2139,7 @@ os.execv('/bin/ps', ['/bin/ps'] + sys.argv[1:])
 }
 
 #[test]
-fn b29_fallback_warns_and_never_redeems_a_reset() {
+fn fallback_warns_and_never_redeems_a_reset() {
     for (used, fence) in [(100.0, "codex"), (20.0, "codex-stale")] {
         let (resets, output) = automatic_reset_attempt(
             &["codex", "--allow-billing", "--allow-resets"],
@@ -2158,7 +2159,7 @@ fn b29_fallback_warns_and_never_redeems_a_reset() {
 }
 
 #[test]
-fn b29_token_policy_change_falls_back_without_new_billing_approval() {
+fn token_policy_change_falls_back_without_new_billing_approval() {
     let (resets, output) = automatic_reset_attempt(
         &["codex", "--allow-billing", "--allow-resets"],
         "pro",
@@ -2179,7 +2180,7 @@ fn b29_token_policy_change_falls_back_without_new_billing_approval() {
 }
 
 #[test]
-fn b29_failed_prepare_preserves_fallback_termination_signals() {
+fn failed_prepare_preserves_fallback_termination_signals() {
     use std::os::unix::process::ExitStatusExt;
     for (fence, signal) in [("codex-term", libc::SIGTERM), ("codex-hup", libc::SIGHUP)] {
         let (resets, output) = automatic_reset_attempt(&["codex"], "pro", 20.0, Some(fence));
@@ -2195,7 +2196,7 @@ fn b29_failed_prepare_preserves_fallback_termination_signals() {
 }
 
 #[test]
-fn b29_failed_prepare_preserves_an_inherited_ignored_hangup() {
+fn failed_prepare_preserves_an_inherited_ignored_hangup() {
     let (resets, output) =
         automatic_reset_attempt(&["codex"], "pro", 20.0, Some("codex-ignore-hup"));
     let error = String::from_utf8_lossy(&output.stderr);
@@ -2208,18 +2209,18 @@ fn b29_failed_prepare_preserves_an_inherited_ignored_hangup() {
 }
 
 #[test]
-fn b29_automatic_launch_bounds_rate_collection() {
-    b29_rate_collection(None);
+fn automatic_launch_bounds_rate_collection() {
+    automatic_rate_collection(None);
 }
 
 #[test]
-fn b29_cancelling_rate_collection_stops_descendants() {
+fn cancelling_rate_collection_stops_descendants() {
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        b29_rate_collection(Some(signal));
+        automatic_rate_collection(Some(signal));
     }
 }
 
-fn b29_rate_collection(signal: Option<i32>) {
+fn automatic_rate_collection(signal: Option<i32>) {
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process::ExitStatusExt;
     let server = Server::start();
@@ -2322,12 +2323,12 @@ os.execv('/bin/ps', ['/bin/ps'] + sys.argv[1:])
 }
 
 #[test]
-fn b29_automatic_child_retains_mode_lease_if_launcher_is_killed() {
+fn automatic_child_retains_mode_lease_if_launcher_is_killed() {
     let server = Server::start();
     server.import(&server.amir, "lane", "login", "seat");
     let home = server.connected_home();
     assert!(server.cli(home.path(), &["use", "lane"]).status.success());
-    let mut lane = B21Lane::start_with_mode(home.path(), "orphan-lease", true);
+    let mut lane = PinnedLane::start_with_mode(home.path(), "orphan-lease", true);
     lane.signal_and_wait(libc::SIGKILL);
     assert_eq!(unsafe { libc::kill(lane.child_pid, 0) }, 0);
     let lease = std::fs::OpenOptions::new()

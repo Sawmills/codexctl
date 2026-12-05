@@ -393,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn b21b_legacy_weekly_duration_accepts_only_a_weekly_header() {
+    fn legacy_weekly_duration_accepts_only_a_weekly_header() {
         let mut account = weekly_account();
         account.primary_resets_at = account.secondary_resets_at.clone();
         assert!(account.primary_window_seconds.is_none());
@@ -414,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn b21b_matching_windows_in_distinct_same_alias_status_rows_stay_ambiguous() {
+    fn matching_windows_in_distinct_same_alias_status_rows_stay_ambiguous() {
         let mut local = weekly_account();
         local.secondary_window_seconds = Some(604800);
         local.primary_resets_at = local.secondary_resets_at.clone();

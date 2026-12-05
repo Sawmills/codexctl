@@ -1194,7 +1194,7 @@ async fn legacy_usage_refresh_replaces_fields_and_failure_preserves_delivery() {
 }
 
 #[tokio::test]
-async fn b8_usage_5xx_keeps_the_owner_available_and_counts_one_attempt() {
+async fn usage_5xx_keeps_the_owner_available_and_counts_one_attempt() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     fixture.fail.store(true, Ordering::SeqCst);
 
@@ -1225,7 +1225,7 @@ async fn b8_usage_5xx_keeps_the_owner_available_and_counts_one_attempt() {
 }
 
 #[tokio::test]
-async fn b8_usage_timeout_keeps_token_delivery_working() {
+async fn usage_timeout_keeps_token_delivery_working() {
     let fixture = Fixture::new(Duration::from_millis(100)).await;
     fixture.hold.store(true, Ordering::SeqCst);
 
@@ -1247,7 +1247,7 @@ async fn b8_usage_timeout_keeps_token_delivery_working() {
 }
 
 #[tokio::test]
-async fn b8_slow_usage_does_not_hold_the_token_lock() {
+async fn slow_usage_does_not_hold_the_token_lock() {
     let fixture = Fixture::new(Duration::from_secs(5)).await;
     fixture.hold.store(true, Ordering::SeqCst);
     let listing = fixture.spawn_list();
@@ -1269,7 +1269,7 @@ async fn b8_slow_usage_does_not_hold_the_token_lock() {
 }
 
 #[tokio::test]
-async fn b8_concurrent_polls_share_one_usage_request() {
+async fn concurrent_polls_share_one_usage_request() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
 
     let (first, second, third) = tokio::join!(fixture.list(), fixture.list(), fixture.list());
@@ -1286,7 +1286,7 @@ async fn b8_concurrent_polls_share_one_usage_request() {
 }
 
 #[tokio::test]
-async fn b8_expired_cache_refreshes_once_and_reports_age() {
+async fn expired_cache_refreshes_once_and_reports_age() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     fixture.list().await;
     fixture.broker.catalog.expire().await;
@@ -1308,7 +1308,7 @@ async fn b8_expired_cache_refreshes_once_and_reports_age() {
 }
 
 #[tokio::test]
-async fn b8_failed_refresh_retains_stale_usage_without_selection_permission() {
+async fn failed_refresh_retains_stale_usage_without_selection_permission() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     assert_eq!(fixture.list().await["credits"]["balance"], "0");
     fixture.broker.catalog.expire().await;
@@ -1337,7 +1337,7 @@ async fn b8_failed_refresh_retains_stale_usage_without_selection_permission() {
 }
 
 #[tokio::test]
-async fn b8_usage_recovers_after_the_failed_attempt_cooldown() {
+async fn usage_recovers_after_the_failed_attempt_cooldown() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     fixture.fail.store(true, Ordering::SeqCst);
     fixture.list().await;
@@ -1358,7 +1358,7 @@ async fn b8_usage_recovers_after_the_failed_attempt_cooldown() {
 }
 
 #[tokio::test]
-async fn b8_credential_rotation_discards_inflight_usage_evidence() {
+async fn credential_rotation_discards_inflight_usage_evidence() {
     let fixture = Fixture::new(Duration::from_secs(5)).await;
     fixture.hold.store(true, Ordering::SeqCst);
     let listing = fixture.spawn_list();
@@ -1394,7 +1394,7 @@ async fn b8_credential_rotation_discards_inflight_usage_evidence() {
 }
 
 #[tokio::test]
-async fn b8_listing_never_recovers_an_unavailable_owner() {
+async fn listing_never_recovers_an_unavailable_owner() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     fixture.broker.owners.read().await["fixture"]
         .1
@@ -1417,7 +1417,7 @@ async fn b8_listing_never_recovers_an_unavailable_owner() {
 }
 
 #[tokio::test]
-async fn b8_known_routing_refusal_prevents_selection_with_fresh_usage() {
+async fn known_routing_refusal_prevents_selection_with_fresh_usage() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     fixture.list().await;
     fixture.broker.owners.read().await["fixture"]
@@ -1438,7 +1438,7 @@ async fn b8_known_routing_refusal_prevents_selection_with_fresh_usage() {
 }
 
 #[tokio::test]
-async fn b8_expired_access_does_not_fetch_or_alert() {
+async fn expired_access_does_not_fetch_or_alert() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     let claims = json!({"sub":"synthetic-login","exp":1,"https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-seat"}});

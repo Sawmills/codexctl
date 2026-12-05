@@ -1161,7 +1161,7 @@ fn pending_local_login_scenario(kill_parent: bool) {
 }
 
 #[test]
-fn hq_rejected_alias_cannot_renew_an_account_owned_by_another_user() {
+fn rejected_alias_cannot_renew_an_account_owned_by_another_user() {
     let server = Server::start();
     let mut rejected = auth("same-login", "same-seat");
     rejected["tokens"]["refresh_token"] = json!("synthetic-rejected-refresh");
@@ -1189,7 +1189,7 @@ fn hq_rejected_alias_cannot_renew_an_account_owned_by_another_user() {
 }
 
 #[test]
-fn hq_partial_native_write_does_not_poison_later_renewal_or_unrelated_import() {
+fn partial_native_write_does_not_poison_later_renewal_or_unrelated_import() {
     let mut server = Server::start();
     assert_eq!(
         server
@@ -1240,7 +1240,7 @@ fn hq_partial_native_write_does_not_poison_later_renewal_or_unrelated_import() {
 }
 
 #[test]
-fn hq_permanent_rejection_allows_a_fresh_login_after_restart() {
+fn permanent_rejection_allows_a_fresh_login_after_restart() {
     let mut server = Server::start();
     assert_eq!(
         server
@@ -1278,7 +1278,7 @@ fn hq_permanent_rejection_allows_a_fresh_login_after_restart() {
 }
 
 #[test]
-fn hq_cli_cancellation_can_run_while_the_original_cli_polls() {
+fn cli_cancellation_can_run_while_the_original_cli_polls() {
     let server = Server::start();
     assert_eq!(
         server
@@ -1316,7 +1316,7 @@ fn hq_cli_cancellation_can_run_while_the_original_cli_polls() {
 }
 
 #[test]
-fn hq_remote_login_normalizes_alias_before_routing() {
+fn remote_login_normalizes_alias_before_routing() {
     let server = Server::start();
     assert_eq!(
         server
@@ -1341,7 +1341,7 @@ fn hq_remote_login_normalizes_alias_before_routing() {
 }
 
 #[test]
-fn hq_login_resolves_the_owner_after_a_concurrent_import_replaces_it() {
+fn login_resolves_the_owner_after_a_concurrent_import_replaces_it() {
     let server = Server::start();
     let mut rejected = auth("amir-login", "same-seat");
     rejected["tokens"]["refresh_token"] = json!("synthetic-rejected-refresh");
@@ -1387,7 +1387,7 @@ fn hq_login_resolves_the_owner_after_a_concurrent_import_replaces_it() {
 }
 
 #[test]
-fn hq_late_worker_cannot_undo_another_accounts_retirement() {
+fn late_worker_cannot_undo_another_accounts_retirement() {
     let server = Server::start();
     assert_eq!(
         server
@@ -1434,7 +1434,7 @@ fn hq_late_worker_cannot_undo_another_accounts_retirement() {
 }
 
 #[test]
-fn hq_relative_state_path_uses_an_absolute_native_home() {
+fn relative_state_path_uses_an_absolute_native_home() {
     let mut server = Server::start();
     assert_eq!(
         server
@@ -1493,7 +1493,7 @@ fn hq_relative_state_path_uses_an_absolute_native_home() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn hq_linux_parent_death_covers_the_missing_child_pid_window() {
+fn linux_parent_death_covers_the_missing_child_pid_window() {
     let mut server = Server::start();
     assert_eq!(
         server
@@ -1546,7 +1546,7 @@ fn hq_linux_parent_death_covers_the_missing_child_pid_window() {
 }
 
 #[test]
-fn hq_corrupt_unspawned_record_fences_only_its_account() {
+fn corrupt_unspawned_record_fences_only_its_account() {
     let mut server = Server::start();
     assert_eq!(
         server
@@ -1586,7 +1586,7 @@ fn hq_corrupt_unspawned_record_fences_only_its_account() {
 }
 
 #[test]
-fn hq_rejection_after_a_partial_verification_still_allows_fresh_login() {
+fn rejection_after_a_partial_verification_still_allows_fresh_login() {
     let server = Server::start();
     assert_eq!(
         server
@@ -1632,7 +1632,7 @@ fn hq_rejection_after_a_partial_verification_still_allows_fresh_login() {
 }
 
 #[test]
-fn hq_verifier_missing_pid_crash_keeps_unrelated_accounts_available() {
+fn verifier_missing_pid_crash_keeps_unrelated_accounts_available() {
     let mut server = Server::start();
     assert_eq!(
         server
@@ -1711,7 +1711,7 @@ fn hq_verifier_missing_pid_crash_keeps_unrelated_accounts_available() {
 }
 
 #[test]
-fn hq_known_local_login_does_not_require_the_server_catalog() {
+fn known_local_login_does_not_require_the_server_catalog() {
     use std::os::unix::fs::PermissionsExt;
     let mut server = Server::start();
     let home = server.connected_home();
@@ -1758,7 +1758,7 @@ fn hq_known_local_login_does_not_require_the_server_catalog() {
 }
 
 #[test]
-fn hq_renewal_refuses_a_live_conflicting_import_journal() {
+fn renewal_refuses_a_live_conflicting_import_journal() {
     let server = Server::start();
     assert_eq!(
         server
@@ -1793,7 +1793,7 @@ fn hq_renewal_refuses_a_live_conflicting_import_journal() {
 }
 
 #[test]
-fn hq_startup_refuses_verification_against_a_conflicting_import_journal() {
+fn startup_refuses_verification_against_a_conflicting_import_journal() {
     let mut server = Server::start();
     assert_eq!(
         server
@@ -1844,7 +1844,7 @@ fn hq_startup_refuses_verification_against_a_conflicting_import_journal() {
 }
 
 #[test]
-fn hq5_verifier_retry_does_not_launch_a_conflicting_selected_journal() {
+fn verifier_retry_does_not_launch_a_conflicting_selected_journal() {
     let server = Server::start();
     assert_eq!(
         server
@@ -1872,7 +1872,7 @@ fn hq5_verifier_retry_does_not_launch_a_conflicting_selected_journal() {
 }
 
 #[test]
-fn hq5_wrong_grant_fences_a_refresh_process_identified_only_by_its_journal() {
+fn wrong_grant_fences_a_refresh_process_identified_only_by_its_journal() {
     let server = Server::start();
     assert_eq!(
         server
@@ -1913,7 +1913,7 @@ fn hq5_wrong_grant_fences_a_refresh_process_identified_only_by_its_journal() {
 }
 
 #[test]
-fn hq5_completed_retirement_retry_does_not_repeat_verification() {
+fn completed_retirement_retry_does_not_repeat_verification() {
     let server = Server::start();
     assert_eq!(
         server
@@ -1947,7 +1947,7 @@ fn hq5_completed_retirement_retry_does_not_repeat_verification() {
 }
 
 #[test]
-fn hq5_unauthenticated_renewal_refuses_before_waiting_for_migration_lock() {
+fn unauthenticated_renewal_refuses_before_waiting_for_migration_lock() {
     let server = Server::start();
     store::atomic_write(&server.root.path().join("mode"), b"hold").unwrap();
     std::thread::scope(|scope| {
@@ -1975,7 +1975,7 @@ fn hq5_unauthenticated_renewal_refuses_before_waiting_for_migration_lock() {
 }
 
 #[test]
-fn hq5_migration_normalizes_the_alias_used_for_lookup() {
+fn migration_normalizes_the_alias_used_for_lookup() {
     let server = Server::start();
     assert_eq!(
         server
@@ -1989,7 +1989,7 @@ fn hq5_migration_normalizes_the_alias_used_for_lookup() {
 }
 
 #[test]
-fn hq6_legacy_whitespace_alias_keeps_its_disk_reservation_and_can_renew() {
+fn legacy_whitespace_alias_keeps_its_disk_reservation_and_can_renew() {
     use aes_gcm::{
         Aes256Gcm,
         aead::{Aead, KeyInit},
@@ -2067,7 +2067,7 @@ fn hq6_legacy_whitespace_alias_keeps_its_disk_reservation_and_can_renew() {
 }
 
 #[test]
-fn hq6_slow_refresh_does_not_block_another_alias_of_the_same_company_user() {
+fn slow_refresh_does_not_block_another_alias_of_the_same_company_user() {
     let server = Server::start();
     assert_eq!(
         server
@@ -2108,7 +2108,7 @@ fn hq6_slow_refresh_does_not_block_another_alias_of_the_same_company_user() {
 }
 
 #[test]
-fn hq6_partial_journal_does_not_prevent_an_unrelated_verified_restart() {
+fn partial_journal_does_not_prevent_an_unrelated_verified_restart() {
     let mut server = Server::start();
     assert_eq!(
         server
@@ -2138,7 +2138,7 @@ fn hq6_partial_journal_does_not_prevent_an_unrelated_verified_restart() {
 }
 
 #[test]
-fn hq7_unstarted_migrations_do_not_permanently_block_each_other() {
+fn unstarted_migrations_do_not_permanently_block_each_other() {
     for cross_user in [false, true] {
         let mut server = Server::start();
         server.stop();
@@ -2190,7 +2190,7 @@ fn hq7_unstarted_migrations_do_not_permanently_block_each_other() {
 }
 
 #[test]
-fn hq7_migration_can_repair_quarantine_without_an_existing_server_account() {
+fn migration_can_repair_quarantine_without_an_existing_server_account() {
     let mut server = Server::start();
     assert_eq!(
         server
@@ -2321,7 +2321,7 @@ fn hq7_migration_can_repair_quarantine_without_an_existing_server_account() {
 }
 
 #[test]
-fn p3_new_local_login_survives_failed_discovery_but_known_server_aliases_stay_fenced() {
+fn new_local_login_survives_failed_discovery_but_known_server_aliases_stay_fenced() {
     use std::os::unix::fs::PermissionsExt;
     let mut server = Server::start();
     assert_eq!(
@@ -2463,7 +2463,7 @@ fn p3_new_local_login_survives_failed_discovery_but_known_server_aliases_stay_fe
 }
 
 #[test]
-fn p3_overlapping_discoveries_preserve_the_newer_server_alias() {
+fn overlapping_discoveries_preserve_the_newer_server_alias() {
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     fn accept(listener: &TcpListener, timeout: Duration) -> Option<TcpStream> {

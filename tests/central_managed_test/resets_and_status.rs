@@ -177,7 +177,7 @@ fn reset_listing_rejects_another_company_users_response() {
 }
 
 #[test]
-fn b8_listing_cannot_disable_tokens_after_a_temporary_owner_error() {
+fn listing_cannot_disable_tokens_after_a_temporary_owner_error() {
     let server = Server::start();
     assert_eq!(
         server
@@ -350,7 +350,7 @@ fn connected_status_json_filter_matches_the_table() {
 }
 
 #[test]
-fn b8_status_json_reports_stale_usage_without_disabling_the_account() {
+fn status_json_reports_stale_usage_without_disabling_the_account() {
     let mut server = Server::start();
     server.import(&server.amir, "personal", "server-login", "server-seat");
     server.stop();
@@ -731,7 +731,7 @@ pub(super) fn automatic_reset_attempt(
 }
 
 #[test]
-fn b30_billing_approval_does_not_auto_select_exhausted_or_usage_based_accounts() {
+fn billing_approval_does_not_auto_select_exhausted_or_usage_based_accounts() {
     for (plan, used) in [("pro", 100.0), ("team_usage_based", 20.0)] {
         let (resets, output) =
             automatic_reset_attempt(&["use", "--allow-billing"], plan, used, None);
