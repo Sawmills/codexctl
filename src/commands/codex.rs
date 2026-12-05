@@ -2473,47 +2473,7 @@ fn is_box_drawing(c: char) -> bool {
 /// Remove ANSI escape sequences (CSI, OSC, and lone two-byte escapes) so styled,
 /// cursor-positioned terminal output can be matched as plain text.
 fn strip_ansi_escapes(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-            continue;
-        }
-        match chars.peek() {
-            Some('[') => {
-                chars.next();
-                // CSI: parameters/intermediates until a final byte 0x40–0x7E.
-                while let Some(&next) = chars.peek() {
-                    chars.next();
-                    if ('\u{40}'..='\u{7e}').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                chars.next();
-                // OSC: until BEL or the ST terminator (ESC \).
-                while let Some(&next) = chars.peek() {
-                    chars.next();
-                    if next == '\u{07}' {
-                        break;
-                    }
-                    if next == '\u{1b}' {
-                        if chars.peek() == Some(&'\\') {
-                            chars.next();
-                        }
-                        break;
-                    }
-                }
-            }
-            Some(_) => {
-                chars.next();
-            }
-            None => {}
-        }
-    }
-    out
+    codexctl::ansi::strip_escapes(input)
 }
 
 fn find_resume_hint_session_id(output: &str) -> Option<String> {

@@ -155,20 +155,29 @@ pub(crate) fn request_id(value: &str) -> Option<String> {
     (uuid || named).then(|| value.to_owned())
 }
 
+/// OpenAI 429 error codes that represent a usage, billing, or plan stop rather
+/// than a retryable rate limit. Single owner shared by relay 429 policy and
+/// outcome error classification.
+pub(crate) const TERMINAL_QUOTA_CODES: &[&str] = &[
+    "usage_limit_reached",
+    "usage_not_included",
+    "insufficient_quota",
+    "credit_balance_exhausted",
+    "organization_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "organization_usage_limit_exceeded",
+    "flex_unavailable",
+];
+
 pub(crate) fn error_class(value: &str) -> &'static str {
+    if let Some(&code) = TERMINAL_QUOTA_CODES.iter().find(|&&code| code == value) {
+        return code;
+    }
     match value {
         "server_is_overloaded" => "server_is_overloaded",
         "capacity_unconfirmed" => "capacity_unconfirmed",
         "rate_limit_exceeded" => "rate_limit_exceeded",
         "slow_down" => "slow_down",
-        "usage_limit_reached" => "usage_limit_reached",
-        "usage_not_included" => "usage_not_included",
-        "insufficient_quota" => "insufficient_quota",
-        "credit_balance_exhausted" => "credit_balance_exhausted",
-        "organization_spend_limit_exceeded" => "organization_spend_limit_exceeded",
-        "project_spend_limit_exceeded" => "project_spend_limit_exceeded",
-        "organization_usage_limit_exceeded" => "organization_usage_limit_exceeded",
-        "flex_unavailable" => "flex_unavailable",
         "login_required" => "login_required",
         "session_expired" => "session_expired",
         "invalid_grant" => "invalid_grant",

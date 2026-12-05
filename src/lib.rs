@@ -1,4 +1,5 @@
 pub(crate) mod alias_suggest;
+pub mod ansi;
 pub mod api;
 #[cfg(feature = "central-prototype")]
 pub mod central;

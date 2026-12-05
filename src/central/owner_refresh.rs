@@ -56,7 +56,7 @@ impl ReasonSlot {
 }
 
 fn upstream_status(line: &str) -> Option<u16> {
-    let plain = strip_ansi(line);
+    let plain = crate::ansi::strip_escapes(line);
     let suffix = plain
         .split_once(REFRESH_FAILED)?
         .1
@@ -92,18 +92,11 @@ const REJECTIONS: &[(&str, &str)] = &[
     ),
 ];
 
-/// Removes terminal color codes; Codex's stderr logger emits them.
-fn strip_ansi(line: &str) -> std::borrow::Cow<'_, str> {
-    static ANSI: OnceLock<Regex> = OnceLock::new();
-    ANSI.get_or_init(|| Regex::new(r"\x1b\[[0-9;]*m").expect("valid regex"))
-        .replace_all(line, "")
-}
-
 /// Reduces a Codex refresh log line to a bounded reason. Permanent provider
 /// codes on 400/401 and Codex's fixed rejection messages count; transient
 /// failures and unknown diagnostics return `None`.
 pub(super) fn classify(line: &str) -> Option<&'static str> {
-    let line = strip_ansi(line);
+    let line = crate::ansi::strip_escapes(line);
     let suffix = line.split_once(REFRESH_FAILED)?.1;
     if suffix.starts_with(" status=") {
         static DETAIL: OnceLock<Regex> = OnceLock::new();
@@ -148,7 +141,7 @@ pub(super) fn redact(line: &str) -> String {
         ))
         .expect("valid regex")
     });
-    let plain = strip_ansi(line);
+    let plain = crate::ansi::strip_escapes(line);
     let cleaned = secret.replace_all(&plain, "[redacted]");
     let mut short: String = cleaned.chars().take(MAX_LINE_CHARS).collect();
     if cleaned.chars().count() > MAX_LINE_CHARS {
