@@ -30,6 +30,43 @@ impl std::fmt::Display for AdmissionDenied {
 }
 impl std::error::Error for AdmissionDenied {}
 
+#[derive(Debug)]
+pub(in crate::central) enum AdmissionError {
+    Denied(AdmissionDenied),
+    Storage(anyhow::Error),
+}
+impl std::fmt::Display for AdmissionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(denied) => denied.fmt(f),
+            Self::Storage(error) => error.fmt(f),
+        }
+    }
+}
+impl std::error::Error for AdmissionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Denied(denied) => Some(denied),
+            Self::Storage(error) => Some(error.as_ref()),
+        }
+    }
+}
+impl From<AdmissionDenied> for AdmissionError {
+    fn from(denied: AdmissionDenied) -> Self {
+        Self::Denied(denied)
+    }
+}
+impl From<anyhow::Error> for AdmissionError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Storage(error)
+    }
+}
+impl From<std::io::Error> for AdmissionError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::central) enum ProcessState {
     Stopped,
@@ -284,7 +321,7 @@ fn admit_candidate(
     auth: &Value,
     kind: AdmissionKind,
     admission: &mut Admission,
-) -> Result<()> {
+) -> std::result::Result<(), AdmissionError> {
     if !overlaps(&candidate.auth, auth) {
         return Ok(());
     }
@@ -309,7 +346,7 @@ pub(in crate::central) fn clear_registry(
     selected: &Path,
     auth: &Value,
     kind: AdmissionKind,
-) -> Result<Admission> {
+) -> std::result::Result<Admission, AdmissionError> {
     clear_registry_inner(accounts, key, selected, auth, kind, None)
 }
 pub(in crate::central) fn clear_shared_registry(
@@ -322,7 +359,7 @@ pub(in crate::central) fn clear_shared_registry(
         String,
         crate::central::storage::identity::RetainedIdentity,
     >,
-) -> Result<Admission> {
+) -> std::result::Result<Admission, AdmissionError> {
     clear_registry_inner(accounts, key, selected, auth, kind, Some(identities))
 }
 fn clear_registry_inner(
@@ -334,7 +371,7 @@ fn clear_registry_inner(
     identities: Option<
         &std::collections::BTreeMap<String, crate::central::storage::identity::RetainedIdentity>,
     >,
-) -> Result<Admission> {
+) -> std::result::Result<Admission, AdmissionError> {
     let incoming_identity = identities
         .map(|_| crate::central::storage::identity::RetainedIdentity::from_auth(auth))
         .transpose()?;
@@ -390,7 +427,7 @@ fn clear_registry_inner(
                 {
                     continue;
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         let saved = match inventory.saved {
@@ -405,7 +442,7 @@ fn clear_registry_inner(
                 {
                     continue;
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         if conflict {

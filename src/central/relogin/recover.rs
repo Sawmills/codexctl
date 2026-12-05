@@ -344,7 +344,9 @@ pub(super) fn check_claim(
     selected: &Path,
     auth: &Value,
 ) -> Result<()> {
-    inventory::clear_registry(accounts, key, selected, auth, AdmissionKind::Renewal).map(|_| ())
+    inventory::clear_registry(accounts, key, selected, auth, AdmissionKind::Renewal)
+        .map(|_| ())
+        .map_err(anyhow::Error::from)
 }
 
 fn rejected(saved: &Vault) -> bool {

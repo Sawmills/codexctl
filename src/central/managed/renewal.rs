@@ -2,7 +2,7 @@
 use super::*;
 use crate::central::storage::{
     Lease,
-    identity::CandidateIdentityMismatch,
+    identity::CandidateValidationError,
     login::{LoginAuthority, LoginKind, LoginOperation, LoginPhase},
 };
 
@@ -115,12 +115,11 @@ impl AccountServer {
             .candidate
             .clone()
             .context("missing shared candidate")?;
-        let identity = central.validate_login_candidate(op).await;
-        if let Err(error) = identity {
-            if error.is::<CandidateIdentityMismatch>() {
+        if let Err(error) = central.validate_login_candidate(op).await {
+            if matches!(error, CandidateValidationError::Mismatch) {
                 op.payload.error = Some("wrong_account".into());
             }
-            return Err(error);
+            return Err(error.into());
         }
         let before = held.vault.clone();
         // A failed refresh publication can leave local evidence ahead of
@@ -270,13 +269,12 @@ impl AccountServer {
             .active()?
             .context("renewal account missing")?;
         let _: Vault = serde_json::from_value(shared.vault)?;
-        let identity = central.validate_login_candidate(op).await;
-        if let Err(error) = identity {
-            if error.is::<CandidateIdentityMismatch>() {
+        if let Err(error) = central.validate_login_candidate(op).await {
+            if matches!(error, CandidateValidationError::Mismatch) {
                 op.payload.error = Some("wrong_account".into());
                 central.login_save(op, LoginPhase::Rejected).await?;
             }
-            return Err(error);
+            return Err(error.into());
         }
         if op.kind == LoginKind::Renewal && !central.login_reserve_renewal(op).await? {
             op.payload.error = Some("relogin_reserved".into());

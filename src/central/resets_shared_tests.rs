@@ -1313,6 +1313,8 @@ async fn postgres_reset_preserves_evidence_only_for_definite_nonconsumption() {
                 .fast_token_read(&id)
                 .await
                 .unwrap()
+                .active()
+                .unwrap()
                 .unwrap()
                 .evidence
                 .is_some()
@@ -1324,6 +1326,8 @@ async fn postgres_reset_preserves_evidence_only_for_definite_nonconsumption() {
         let evidence = central
             .fast_token_read(&id)
             .await
+            .unwrap()
+            .active()
             .unwrap()
             .unwrap()
             .evidence;

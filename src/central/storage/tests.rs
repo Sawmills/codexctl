@@ -291,7 +291,13 @@ async fn token_evidence_follows_the_lease_and_the_credential_revision() {
             .await
             .unwrap()
     );
-    let read = shared.fast_token_read("a").await.unwrap().expect("account");
+    let read = shared
+        .fast_token_read("a")
+        .await
+        .unwrap()
+        .active()
+        .unwrap()
+        .expect("account");
     assert_eq!((read.revision, read.alias.as_str()), (2, "seat"));
     assert!(!read.fenced);
     assert!(read.now > 1_700_000_000);
@@ -326,6 +332,8 @@ async fn token_evidence_follows_the_lease_and_the_credential_revision() {
         .fast_token_read("a")
         .await
         .unwrap()
+        .active()
+        .unwrap()
         .unwrap()
         .evidence
         .unwrap();
@@ -345,6 +353,8 @@ async fn token_evidence_follows_the_lease_and_the_credential_revision() {
         .fast_token_read("a")
         .await
         .unwrap()
+        .active()
+        .unwrap()
         .unwrap()
         .evidence
         .unwrap();
@@ -360,6 +370,8 @@ async fn token_evidence_follows_the_lease_and_the_credential_revision() {
         shared
             .fast_token_read("a")
             .await
+            .unwrap()
+            .active()
             .unwrap()
             .unwrap()
             .evidence
@@ -384,6 +396,8 @@ async fn token_evidence_follows_the_lease_and_the_credential_revision() {
         .fast_token_read("a")
         .await
         .unwrap()
+        .active()
+        .unwrap()
         .unwrap()
         .evidence
         .unwrap();
@@ -401,6 +415,8 @@ async fn token_evidence_follows_the_lease_and_the_credential_revision() {
         .fast_token_read("a")
         .await
         .unwrap()
+        .active()
+        .unwrap()
         .unwrap()
         .evidence
         .unwrap();
@@ -413,14 +429,10 @@ async fn token_evidence_follows_the_lease_and_the_credential_revision() {
         )
         .await
         .unwrap();
-    assert!(
-        shared
-            .fast_token_read("a")
-            .await
-            .err()
-            .unwrap()
-            .is::<AccountRemoved>()
-    );
+    assert!(matches!(
+        shared.fast_token_read("a").await.unwrap(),
+        AccountState::Removed
+    ));
     control
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
         .await

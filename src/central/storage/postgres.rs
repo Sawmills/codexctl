@@ -979,8 +979,8 @@ impl PostgresStore {
             if let Some(claims) = claims.as_ref() {
                 match identity::record_claims(&client, &record.account_id, claims).await {
                     Ok(()) => {}
-                    Err(error) if error.is::<identity::IdentityDenied>() => return Ok(false),
-                    Err(error) => return Err(error),
+                    Err(identity::IdentityCheckError::Denied(_)) => return Ok(false),
+                    Err(identity::IdentityCheckError::Other(error)) => return Err(error),
                 }
             }
             if let Some(observation) = observation {
@@ -1006,7 +1006,7 @@ impl PostgresStore {
     pub(super) async fn fast_token_read(
         &self,
         account_id: &str,
-    ) -> Result<Option<super::super::fast_path::FastRead>> {
+    ) -> Result<AccountState<super::super::fast_path::FastRead>> {
         let row = self.client().await?.query_opt(concat!(
             "SELECT current_database() AS database,a.user_id,a.alias,a.revision,a.encrypted_vault,a.deleted_at IS NOT NULL AS removed,",
             "EXISTS(SELECT 1 FROM central_login_operations WHERE ", login_fence!(), ") AS fenced,",
@@ -1019,13 +1019,10 @@ impl PostgresStore {
             "FROM central_accounts a LEFT JOIN central_token_evidence e ON e.account_id=a.account_id AND e.deleted_at IS NULL ",
             "WHERE a.account_id=$1"
         ), &[&account_id]).await?;
-        let state = match row {
-            Some(row) if row.get::<_, bool>("removed") => AccountState::Removed,
-            Some(row) => AccountState::Active(row),
-            None => AccountState::Missing,
-        };
-        let Some(row) = state.active()? else {
-            return Ok(None);
+        let row = match row {
+            Some(row) if row.get::<_, bool>("removed") => return Ok(AccountState::Removed),
+            Some(row) => row,
+            None => return Ok(AccountState::Missing),
         };
         let encrypted: Vec<u8> = row.get("encrypted_vault");
         let vault = serde_json::from_slice(&vault::decrypt_bytes(&self.key, &encrypted)?)?;
@@ -1064,7 +1061,7 @@ impl PostgresStore {
                 },
             }),
         };
-        Ok(Some(super::super::fast_path::FastRead {
+        Ok(AccountState::Active(super::super::fast_path::FastRead {
             database: row.get("database"),
             user_id: row.get("user_id"),
             alias: row.get("alias"),

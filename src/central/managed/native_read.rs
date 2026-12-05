@@ -4,7 +4,7 @@
 use super::super::*;
 use crate::central::{
     owner::{billing_class, supported_native_routing, usage},
-    rpc::RoutingPolicyError,
+    rpc::OwnerReadError,
 };
 
 pub(super) const NATIVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
@@ -79,7 +79,7 @@ impl RefreshOwner {
 
     /// Logs and counts a failed owner refresh with the provider's bounded
     /// reason, read before the fence can stop the child.
-    pub(in crate::central) async fn refresh_failed(&mut self, error: Option<&anyhow::Error>) {
+    pub(in crate::central) async fn refresh_failed(&mut self, error: Option<&OwnerReadError>) {
         let reason = match self.rpc.as_ref() {
             Some(rpc) => rpc.refresh_failure_reason().await,
             None => None,
@@ -155,11 +155,12 @@ impl NativeRead<'_> {
         })
     }
 
-    fn native_failure(&mut self, error: anyhow::Error, billing: bool) -> TokenFailure {
+    fn native_failure(&mut self, error: OwnerReadError, billing: bool) -> TokenFailure {
         self.owner.retry_requires_billing = billing;
-        if error.is::<RoutingPolicyError>() {
+        if matches!(error, OwnerReadError::RoutingPolicy) {
             return TokenFailure::UnsupportedRouting;
         }
+        let error = error.into_anyhow();
         if self.owner.rpc.as_ref().is_some_and(Rpc::rejected_login) {
             self.owner.fence(false);
         } else if vault::token(&self.owner.vault.auth)
@@ -181,13 +182,17 @@ impl NativeRead<'_> {
         TokenFailure::Unavailable(error)
     }
 
-    async fn native_read(&mut self, method: &str, mut params: Value) -> Result<Value> {
+    async fn native_read(
+        &mut self,
+        method: &str,
+        mut params: Value,
+    ) -> std::result::Result<Value, OwnerReadError> {
         loop {
             if self
                 .lease_lost
                 .is_some_and(|lost| lost.load(Ordering::Acquire))
             {
-                anyhow::bail!("credential owner lease lost");
+                return Err(anyhow::anyhow!("credential owner lease lost").into());
             }
             let before = self.owner.vault.auth.clone();
             let result = self
@@ -199,7 +204,7 @@ impl NativeRead<'_> {
                 .await;
             let error = match result {
                 Ok(value) => return Ok(value),
-                Err(error) if error.is::<RoutingPolicyError>() => return Err(error),
+                Err(OwnerReadError::RoutingPolicy) => return Err(OwnerReadError::RoutingPolicy),
                 Err(error) => error,
             };
             self.owner.refresh_failed(Some(&error)).await;
@@ -315,10 +320,7 @@ impl NativeRead<'_> {
         } else {
             Ok(())
         };
-        if result
-            .as_ref()
-            .is_err_and(|error| error.is::<RoutingPolicyError>())
-        {
+        if matches!(result, Err(OwnerReadError::RoutingPolicy)) {
             self.owner.routing_refused = true;
         }
         if force
@@ -337,7 +339,7 @@ impl NativeRead<'_> {
         if let Err(error) = result {
             if self.device.is_some()
                 && !request.billing
-                && !error.is::<RoutingPolicyError>()
+                && !matches!(error, OwnerReadError::RoutingPolicy)
                 && let Some(token) = self.cached_plain_token()
             {
                 return Ok(token);
@@ -422,10 +424,7 @@ impl NativeRead<'_> {
                 self.owner.fence(false);
             }
             let mut current = snapshot?;
-            if result
-                .as_ref()
-                .is_err_and(|error| error.is::<RoutingPolicyError>())
-            {
+            if matches!(result, Err(OwnerReadError::RoutingPolicy)) {
                 self.owner.routing_refused = true;
             }
             let account = match result {
@@ -433,7 +432,7 @@ impl NativeRead<'_> {
                 Err(error) => {
                     if self.device.is_some()
                         && !requested
-                        && !error.is::<RoutingPolicyError>()
+                        && !matches!(error, OwnerReadError::RoutingPolicy)
                         && let Some(token) = self.cached_plain_token()
                     {
                         return Ok(token);

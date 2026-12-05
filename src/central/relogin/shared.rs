@@ -570,17 +570,18 @@ async fn start_for(
         failure_reported: false,
     };
     if !db.login_create(&op).await.map_err(|error| {
-        if error.is::<crate::central::storage::AccountRemoved>() {
-            broker.error(StatusCode::NOT_FOUND, "account_removed")
-        } else if error.is::<crate::central::storage::login::LoginAuthorityEnded>() {
-            broker.error(StatusCode::UNAUTHORIZED, "login_authority_ended")
-        } else if error
-            .downcast_ref::<crate::central::resets::Refusal>()
-            .is_some_and(|refusal| refusal.0 == "reset_in_progress")
-        {
-            broker.error(StatusCode::SERVICE_UNAVAILABLE, "reset_in_progress")
-        } else {
-            failure(&broker)
+        use crate::central::storage::login::LoginCreateError;
+        match error {
+            LoginCreateError::AccountRemoved => {
+                broker.error(StatusCode::NOT_FOUND, "account_removed")
+            }
+            LoginCreateError::AuthorityEnded => {
+                broker.error(StatusCode::UNAUTHORIZED, "login_authority_ended")
+            }
+            LoginCreateError::ResetInProgress => {
+                broker.error(StatusCode::SERVICE_UNAVAILABLE, "reset_in_progress")
+            }
+            LoginCreateError::Other(_) => failure(&broker),
         }
     })? {
         let existing = db

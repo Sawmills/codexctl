@@ -431,13 +431,35 @@ impl std::fmt::Display for ApiStatusError {
 impl std::error::Error for ApiStatusError {}
 
 #[derive(Debug)]
-pub(crate) struct ResetRejected(pub reqwest::StatusCode);
-impl std::fmt::Display for ResetRejected {
+pub(crate) enum ResetConsumeError {
+    AuthExpired,
+    Rejected(reqwest::StatusCode),
+    Other(anyhow::Error),
+}
+impl std::fmt::Display for ResetConsumeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "reset credits API rejected redemption (HTTP {})", self.0)
+        match self {
+            Self::AuthExpired => AuthExpired.fmt(f),
+            Self::Rejected(status) => {
+                write!(f, "reset credits API rejected redemption (HTTP {status})")
+            }
+            Self::Other(error) => error.fmt(f),
+        }
     }
 }
-impl std::error::Error for ResetRejected {}
+impl std::error::Error for ResetConsumeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            _ => None,
+        }
+    }
+}
+impl From<anyhow::Error> for ResetConsumeError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(error)
+    }
+}
 
 pub(crate) const RESET_CREDITS_URL: &str =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
@@ -500,6 +522,11 @@ pub async fn consume_reset_credit_async(
         credit_id,
     )
     .await
+    .map_err(|error| match error {
+        ResetConsumeError::AuthExpired => AuthExpired.into(),
+        ResetConsumeError::Other(error) => error,
+        other => other.into(),
+    })
 }
 
 pub(crate) async fn consume_reset_credit_at(
@@ -509,7 +536,7 @@ pub(crate) async fn consume_reset_credit_at(
     account_id: Option<&str>,
     redeem_request_id: &str,
     credit_id: Option<&str>,
-) -> Result<ConsumeResetResponse> {
+) -> std::result::Result<ConsumeResetResponse, ResetConsumeError> {
     let mut body = serde_json::json!({ "redeem_request_id": redeem_request_id });
     if let Some(credit_id) = credit_id {
         body["credit_id"] = serde_json::Value::String(credit_id.to_string());
@@ -530,7 +557,7 @@ pub(crate) async fn consume_reset_credit_at(
 
     let status = resp.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(AuthExpired.into());
+        return Err(ResetConsumeError::AuthExpired);
     }
     if status.is_client_error()
         && !matches!(
@@ -538,15 +565,16 @@ pub(crate) async fn consume_reset_credit_at(
             reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
         )
     {
-        return Err(ResetRejected(status).into());
+        return Err(ResetConsumeError::Rejected(status));
     }
     if !status.is_success() {
-        anyhow::bail!("reset credits API returned {status}");
+        return Err(anyhow::anyhow!("reset credits API returned {status}").into());
     }
 
-    resp.json::<ConsumeResetResponse>()
+    Ok(resp
+        .json::<ConsumeResetResponse>()
         .await
-        .context("failed to parse reset redemption response")
+        .context("failed to parse reset redemption response")?)
 }
 
 /// A unique idempotency key for one redemption attempt.

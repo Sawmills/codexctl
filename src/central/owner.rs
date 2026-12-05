@@ -2,7 +2,7 @@
 //! classification shared by the account server and legacy prototype.
 
 use super::{
-    rpc::{RoutingPolicyError, Rpc},
+    rpc::Rpc,
     vault::{self, Vault},
 };
 use crate::{api, store};
@@ -102,11 +102,7 @@ pub(super) fn retry_clock_now() -> u64 {
 
 impl From<anyhow::Error> for TokenFailure {
     fn from(error: anyhow::Error) -> Self {
-        if error.is::<RoutingPolicyError>() {
-            Self::UnsupportedRouting
-        } else {
-            Self::Unavailable(error)
-        }
+        Self::Unavailable(error)
     }
 }
 

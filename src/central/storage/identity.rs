@@ -53,13 +53,31 @@ impl Claims {
 }
 
 #[derive(Debug)]
-pub(in crate::central) struct CandidateIdentityMismatch;
-impl std::fmt::Display for CandidateIdentityMismatch {
+pub(in crate::central) enum CandidateValidationError {
+    Mismatch,
+    Other(anyhow::Error),
+}
+impl std::fmt::Display for CandidateValidationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("login candidate identity changed")
+        match self {
+            Self::Mismatch => f.write_str("login candidate identity changed"),
+            Self::Other(error) => error.fmt(f),
+        }
     }
 }
-impl std::error::Error for CandidateIdentityMismatch {}
+impl std::error::Error for CandidateValidationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Mismatch => None,
+            Self::Other(error) => Some(error.as_ref()),
+        }
+    }
+}
+impl From<anyhow::Error> for CandidateValidationError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(error)
+    }
+}
 
 #[derive(Debug)]
 pub(in crate::central) enum IdentityDenied {
@@ -85,11 +103,48 @@ impl std::fmt::Display for IdentityDenied {
 }
 impl std::error::Error for IdentityDenied {}
 
+#[derive(Debug)]
+pub(in crate::central) enum IdentityCheckError {
+    Denied(IdentityDenied),
+    Other(anyhow::Error),
+}
+impl std::fmt::Display for IdentityCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(denied) => denied.fmt(f),
+            Self::Other(error) => error.fmt(f),
+        }
+    }
+}
+impl std::error::Error for IdentityCheckError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Denied(denied) => Some(denied),
+            Self::Other(error) => Some(error.as_ref()),
+        }
+    }
+}
+impl From<IdentityDenied> for IdentityCheckError {
+    fn from(denied: IdentityDenied) -> Self {
+        Self::Denied(denied)
+    }
+}
+impl From<anyhow::Error> for IdentityCheckError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(error)
+    }
+}
+impl From<tokio_postgres::Error> for IdentityCheckError {
+    fn from(error: tokio_postgres::Error) -> Self {
+        Self::Other(error.into())
+    }
+}
+
 pub(super) async fn check_claims(
     tx: &tokio_postgres::Transaction<'_>,
     account: &str,
     claims: &Claims,
-) -> Result<()> {
+) -> std::result::Result<(), IdentityCheckError> {
     let tags = claims.tags();
     let reserved: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM central_login_identity_reservations r JOIN central_login_operations o USING(user_id,id) WHERE r.deleted_at IS NULL AND r.workspace=$1 AND r.namespace||':'||r.claim=ANY($2) AND o.account_id IS DISTINCT FROM $3)", &[&claims.workspace,&tags,&account]).await?.get(0);
     if reserved {
@@ -212,7 +267,7 @@ pub(super) async fn record_claims(
     tx: &tokio_postgres::Transaction<'_>,
     account: &str,
     claims: &Claims,
-) -> Result<()> {
+) -> std::result::Result<(), IdentityCheckError> {
     let empty = Claims {
         workspace: claims.workspace.clone(),
         logins: Default::default(),
@@ -410,7 +465,7 @@ impl CentralStore {
     pub(in crate::central) async fn validate_login_candidate(
         &self,
         op: &LoginOperation,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), CandidateValidationError> {
         let db = self.login_db()?;
         let candidate = Claims::from_auth(
             op.payload
@@ -419,17 +474,41 @@ impl CentralStore {
                 .context("missing login candidate")?,
         )?;
         let cipher = vault::cipher(&db.key)?;
-        bounded_db(async {
+        tokio::time::timeout(DB_TIMEOUT, async {
             let mut client = db.admission_client().await?;
-            let tx = client.transaction().await?;
+            let tx = client
+                .transaction()
+                .await
+                .map_err(anyhow::Error::from)?;
             let _admission_timing = lock_admission(&tx).await?;
-            let row = tx.query_opt("SELECT encrypted_vault FROM central_accounts WHERE account_id=$1 AND user_id=$2 AND deleted_at IS NULL", &[&op.account()?,&op.user]).await?.context("login account missing")?;
+            let row = tx
+                .query_opt(
+                    "SELECT encrypted_vault FROM central_accounts WHERE account_id=$1 AND user_id=$2 AND deleted_at IS NULL",
+                    &[&op.account()?, &op.user],
+                )
+                .await
+                .map_err(anyhow::Error::from)?
+                .context("login account missing")?;
             let bytes: Vec<u8> = row.get(0);
-            let saved: vault::Vault = serde_json::from_slice(&vault::decrypt_with_cipher(&cipher,&bytes)?)?;
+            let saved: vault::Vault = serde_json::from_slice(
+                &vault::decrypt_with_cipher(&cipher, &bytes)?,
+            )
+            .map_err(anyhow::Error::from)?;
             let current = Claims::from_auth(&saved.auth)?;
-            if current.workspace != candidate.workspace || !matches!(known_claims(&tx,op.account()?,&current).await?.compare(&candidate.logins),IdentityDecision::Same) { return Err(CandidateIdentityMismatch.into()); }
+            if current.workspace != candidate.workspace
+                || !matches!(
+                    known_claims(&tx, op.account()?, &current)
+                        .await?
+                        .compare(&candidate.logins),
+                    IdentityDecision::Same
+                )
+            {
+                return Err(CandidateValidationError::Mismatch);
+            }
             Ok(())
-        }).await
+        })
+        .await
+        .context("central PostgreSQL operation timed out")?
     }
 }
 
@@ -438,16 +517,17 @@ impl CentralStore {
         &self,
         account: &str,
         auth: &Value,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), IdentityCheckError> {
         let db = self.login_db()?;
         let claims = Claims::from_auth(auth)?;
-        bounded_db(async {
+        tokio::time::timeout(DB_TIMEOUT, async {
             let mut client = db.admission_client().await?;
             let tx = client.transaction().await?;
             let _admission_timing = lock_admission(&tx).await?;
             check_claims(&tx, account, &claims).await
         })
         .await
+        .context("central PostgreSQL operation timed out")?
     }
 }
 

@@ -215,8 +215,10 @@ pub(super) async fn wait_for_holder(
         tokio::time::sleep(jittered(backoff).min(deadline - now)).await;
         backoff = (backoff * 2).min(Duration::from_secs(1));
         match central.account_revision(account_id).await {
-            Err(error) if error.is::<super::storage::AccountRemoved>() => return Seen::Removed,
-            Ok(Some(current)) if current != revision => return Seen::Committed,
+            Ok(super::storage::AccountState::Removed) => return Seen::Removed,
+            Ok(super::storage::AccountState::Active(current)) if current != revision => {
+                return Seen::Committed;
+            }
             _ => {}
         }
         if !central

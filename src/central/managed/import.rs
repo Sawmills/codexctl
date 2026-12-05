@@ -108,7 +108,14 @@ impl AccountServer {
             central
                 .check_import_identity(&id, &input.auth)
                 .await
-                .map_err(|error| self.storage_admission_failure(error))?;
+                .map_err(|error| match error {
+                    super::super::storage::identity::IdentityCheckError::Denied(denied) => {
+                        self.error(StatusCode::CONFLICT, denied.reason())
+                    }
+                    super::super::storage::identity::IdentityCheckError::Other(_) => {
+                        self.error(StatusCode::SERVICE_UNAVAILABLE, "persistence_failed")
+                    }
+                })?;
         }
         if self.read_only {
             return Err(self.error(StatusCode::CONFLICT, "verification_requires_refresh"));
@@ -255,23 +262,23 @@ impl AccountServer {
         };
         cleared
             .map(|admission| admission.quarantine_repair)
-            .map_err(
-                |error| match error.downcast_ref::<relogin::AdmissionDenied>() {
-                    Some(relogin::AdmissionDenied::Reserved) => {
-                        self.error(StatusCode::CONFLICT, "relogin_reserved")
-                    }
-                    Some(relogin::AdmissionDenied::Owned) => {
-                        self.error(StatusCode::CONFLICT, "account_already_owned")
-                    }
-                    Some(relogin::AdmissionDenied::IdentityConflict) => {
-                        self.error(StatusCode::CONFLICT, "alias_identity_conflict")
-                    }
-                    Some(relogin::AdmissionDenied::Unsettled) => {
-                        self.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
-                    }
-                    None => self.error(StatusCode::SERVICE_UNAVAILABLE, "recovery_failed"),
-                },
-            )
+            .map_err(|error| match error {
+                relogin::AdmissionError::Denied(relogin::AdmissionDenied::Reserved) => {
+                    self.error(StatusCode::CONFLICT, "relogin_reserved")
+                }
+                relogin::AdmissionError::Denied(relogin::AdmissionDenied::Owned) => {
+                    self.error(StatusCode::CONFLICT, "account_already_owned")
+                }
+                relogin::AdmissionError::Denied(relogin::AdmissionDenied::IdentityConflict) => {
+                    self.error(StatusCode::CONFLICT, "alias_identity_conflict")
+                }
+                relogin::AdmissionError::Denied(relogin::AdmissionDenied::Unsettled) => {
+                    self.error(StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable")
+                }
+                relogin::AdmissionError::Storage(_) => {
+                    self.error(StatusCode::SERVICE_UNAVAILABLE, "recovery_failed")
+                }
+            })
     }
 
     /// Retire an existing live owner for `id`, or return its verified summary

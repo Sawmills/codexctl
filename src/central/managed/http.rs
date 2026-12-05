@@ -24,17 +24,12 @@ pub(super) async fn fast_token(
 ) -> Result<(TokenResponse, String), fast_path::Miss> {
     use fast_path::Miss;
     let central = broker.central.as_ref().ok_or(Miss::Disabled)?;
-    let read = central
-        .fast_token_read(account_id)
-        .await
-        .map_err(|error| {
-            if error.is::<super::super::storage::AccountRemoved>() {
-                Miss::Removed
-            } else {
-                Miss::ReadFailed
-            }
-        })?
-        .ok_or(Miss::Identity)?;
+    let read = match central.fast_token_read(account_id).await {
+        Ok(super::super::storage::AccountState::Active(read)) => read,
+        Ok(super::super::storage::AccountState::Removed) => return Err(Miss::Removed),
+        Ok(super::super::storage::AccountState::Missing) => return Err(Miss::Identity),
+        Err(_) => return Err(Miss::ReadFailed),
+    };
     if read.fenced {
         return Err(Miss::Fenced);
     }

@@ -852,10 +852,10 @@ impl CentralStore {
     pub(in crate::central) async fn fast_token_read(
         &self,
         account_id: &str,
-    ) -> Result<Option<super::fast_path::FastRead>> {
+    ) -> Result<AccountState<super::fast_path::FastRead>> {
         match self {
             Self::Postgres(db) => bounded_db(db.fast_token_read(account_id)).await,
-            Self::File(_) => Ok(None),
+            Self::File(_) => Ok(AccountState::Missing),
         }
     }
 
@@ -883,13 +883,13 @@ impl CentralStore {
     pub(in crate::central) async fn account_revision(
         &self,
         account_id: &str,
-    ) -> Result<Option<i64>> {
+    ) -> Result<AccountState<i64>> {
         let db = match self {
-            Self::File(_) => return Ok(None),
+            Self::File(_) => return Ok(AccountState::Missing),
             Self::Postgres(db) => db,
         };
         bounded_db(async {
-            let row=db
+            let row = db
                 .client()
                 .await?
                 .query_opt(
@@ -897,11 +897,11 @@ impl CentralStore {
                     &[&account_id],
                 )
                 .await?;
-            match row {
-                Some(row) if row.get::<_,bool>(1)=>AccountState::Removed,
-                Some(row)=>AccountState::Active(row.get::<_,i64>(0)),
-                None=>AccountState::Missing,
-            }.active()
+            Ok(match row {
+                Some(row) if row.get::<_, bool>(1) => AccountState::Removed,
+                Some(row) => AccountState::Active(row.get::<_, i64>(0)),
+                None => AccountState::Missing,
+            })
         })
         .await
     }

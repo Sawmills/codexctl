@@ -345,18 +345,26 @@ async fn redeem(
             .reset_reader
             .redeem(&mut owner, &request)
             .await
-            .map_err(|error| {
-                if !error.is::<Refusal>() {
+            .map_err(|error| match error {
+                ResetError::Refusal(reason) => worker.error(StatusCode::CONFLICT, reason),
+                ResetError::TerminalRejection(reason) => {
+                    let mut detail = reason;
+                    redact_auth_strings(&owner.vault.auth, &mut detail);
+                    let detail: String = detail.chars().take(4096).collect();
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"operation":"reset_redemption","stage":"redeem","error":detail})
+                    );
+                    worker.error(StatusCode::UNPROCESSABLE_ENTITY, "reset_rejected")
+                }
+                ResetError::Other(error) => {
                     let mut detail = format!("{error:#}");
                     redact_auth_strings(&owner.vault.auth, &mut detail);
                     let detail: String = detail.chars().take(4096).collect();
-                    eprintln!("{}", serde_json::json!({"operation":"reset_redemption","stage":"redeem","error":detail}));
-                }
-                if let Some(refusal) = error.downcast_ref::<Refusal>() {
-                    worker.error(StatusCode::CONFLICT, refusal.0)
-                } else if error.is::<TerminalRejection>() {
-                    worker.error(StatusCode::UNPROCESSABLE_ENTITY, "reset_rejected")
-                } else {
+                    eprintln!(
+                        "{}",
+                        serde_json::json!({"operation":"reset_redemption","stage":"redeem","error":detail})
+                    );
                     worker.error(StatusCode::BAD_GATEWAY, "reset_redeem_failed")
                 }
             })
@@ -388,22 +396,48 @@ pub(super) fn redact_auth_strings(value: &serde_json::Value, detail: &mut String
 }
 
 #[derive(Debug)]
-pub(in crate::central) struct Refusal(pub &'static str);
-impl std::fmt::Display for Refusal {
+pub(in crate::central) enum ResetError {
+    Refusal(&'static str),
+    TerminalRejection(String),
+    Other(anyhow::Error),
+}
+impl std::fmt::Display for ResetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        match self {
+            Self::Refusal(reason) => f.write_str(reason),
+            Self::TerminalRejection(reason) => f.write_str(reason),
+            Self::Other(error) => error.fmt(f),
+        }
     }
 }
-impl std::error::Error for Refusal {}
-
-#[derive(Debug)]
-struct TerminalRejection(String);
-impl std::fmt::Display for TerminalRejection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+impl std::error::Error for ResetError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Other(error) => Some(error.as_ref()),
+            _ => None,
+        }
     }
 }
-impl std::error::Error for TerminalRejection {}
+impl From<anyhow::Error> for ResetError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(error)
+    }
+}
+impl From<std::io::Error> for ResetError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Other(error.into())
+    }
+}
+impl From<serde_json::Error> for ResetError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Other(error.into())
+    }
+}
+impl From<tokio_postgres::Error> for ResetError {
+    fn from(error: tokio_postgres::Error) -> Self {
+        Self::Other(error.into())
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Pending {
@@ -418,13 +452,13 @@ struct Pending {
 const RECEIPT_LIMIT: usize = 256;
 
 impl Pending {
-    fn join(&mut self, request: &str) -> Result<bool> {
+    fn join(&mut self, request: &str) -> std::result::Result<bool, ResetError> {
         if request == self.request_id || self.joined_requests.contains(request) {
             return Ok(false);
         }
         // Reserve a receipt for the original request and every accepted join.
         if self.joined_requests.len() >= RECEIPT_LIMIT - 1 {
-            return Err(Refusal("reset_busy").into());
+            return Err(ResetError::Refusal("reset_busy"));
         }
         Ok(self.joined_requests.insert(request.into()))
     }
@@ -478,7 +512,7 @@ impl Reader {
         &self,
         owner: &mut super::owner::RefreshOwner,
         request: &Redemption,
-    ) -> Result<api::ConsumeResetResponse> {
+    ) -> std::result::Result<api::ConsumeResetResponse, ResetError> {
         let path = owner.state.join("reset-redemptions.json");
         let mut journal: Journal = if path.try_exists()? {
             serde_json::from_slice(&super::vault::private_read(&path)?)?
@@ -487,7 +521,9 @@ impl Reader {
         };
         if let Some(response) = journal.completed.get(&request.redeem_request_id) {
             if response.code == api::ConsumeResetCode::Unknown {
-                return Err(TerminalRejection("provider rejected this operation".into()).into());
+                return Err(ResetError::TerminalRejection(
+                    "provider rejected this operation".into(),
+                ));
             }
             let mut response = response.clone();
             if matches!(
@@ -525,30 +561,47 @@ impl Reader {
                         anyhow::anyhow!("refresh owner workspace routing is unsupported")
                     }
                 })?;
-            anyhow::ensure!(
-                token.native_routing_supported,
-                "unsupported workspace routing"
-            );
-            let result = async {
+            if !token.native_routing_supported {
+                return Err(anyhow::anyhow!("unsupported workspace routing").into());
+            }
+            enum AttemptOutcome {
+                RetryAuth,
+                Done(std::result::Result<api::ConsumeResetResponse, ResetError>),
+            }
+            let outcome: AttemptOutcome = async {
                 if journal.pending.is_none() {
-                    let usage = api::fetch_usage_at(
+                    let usage = match api::fetch_usage_at(
                         &self.client,
                         &self.usage_url,
                         &token.access_token,
                         Some(&token.chatgpt_account_id),
                     )
-                    .await?;
+                    .await
+                    {
+                        Ok(usage) => usage,
+                        Err(error) if attempt == 0 && error.is::<api::AuthExpired>() => {
+                            return AttemptOutcome::RetryAuth;
+                        }
+                        Err(error) => return AttemptOutcome::Done(Err(error.into())),
+                    };
                     if usage.reset_credits_applicable() <= 0 {
-                        return Err(Refusal("nothing_to_reset").into());
+                        return AttemptOutcome::Done(Err(ResetError::Refusal("nothing_to_reset")));
                     }
-                    let details = api::fetch_reset_credits_at(
+                    let details = match api::fetch_reset_credits_at(
                         &self.client,
                         &self.credits_url,
                         &token.access_token,
                         Some(&token.chatgpt_account_id),
                     )
-                    .await?;
-                    let credit = details
+                    .await
+                    {
+                        Ok(details) => details,
+                        Err(error) if attempt == 0 && error.is::<api::AuthExpired>() => {
+                            return AttemptOutcome::RetryAuth;
+                        }
+                        Err(error) => return AttemptOutcome::Done(Err(error.into())),
+                    };
+                    let Some(credit) = details
                         .credits
                         .iter()
                         .filter(|c| c.is_available())
@@ -557,25 +610,40 @@ impl Reader {
                                 .is_none_or(|t| t > chrono::Utc::now().timestamp())
                         })
                         .min_by_key(|c| c.expires_at_timestamp().unwrap_or(i64::MAX))
-                        .ok_or(Refusal("no_reset_credit"))?;
+                    else {
+                        return AttemptOutcome::Done(Err(ResetError::Refusal("no_reset_credit")));
+                    };
+                    let upstream_id = match serde_json::to_vec(&(
+                        &owner.vault.user,
+                        &owner.vault.alias,
+                        &request.redeem_request_id,
+                    )) {
+                        Ok(bytes) => super::vault::digest(&bytes),
+                        Err(error) => return AttemptOutcome::Done(Err(error.into())),
+                    };
                     journal.pending = Some(Pending {
                         actor: None,
                         request_id: request.redeem_request_id.clone(),
                         joined_requests: std::collections::BTreeSet::new(),
                         credit_id: credit.id.clone(),
-                        upstream_id: super::vault::digest(&serde_json::to_vec(&(
-                            &owner.vault.user,
-                            &owner.vault.alias,
-                            &request.redeem_request_id,
-                        ))?),
+                        upstream_id,
                     });
                     // A crash or timeout after this point retries this exact credit and key.
-                    crate::store::atomic_write(&path, &serde_json::to_vec(&journal)?)?;
+                    let written = serde_json::to_vec(&journal)
+                        .map_err(ResetError::from)
+                        .and_then(|bytes| {
+                            crate::store::atomic_write(&path, &bytes).map_err(ResetError::from)
+                        });
+                    if let Err(error) = written {
+                        return AttemptOutcome::Done(Err(error));
+                    }
                 }
-                let pending = journal
-                    .pending
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("missing redemption journal"))?;
+                let Some(pending) = journal.pending.as_ref() else {
+                    return AttemptOutcome::Done(Err(anyhow::anyhow!(
+                        "missing redemption journal"
+                    )
+                    .into()));
+                };
                 let response = api::consume_reset_credit_at(
                     &self.client,
                     &self.credits_url,
@@ -591,51 +659,63 @@ impl Reader {
                         Some("provider returned an unrecognized redemption code".to_owned()),
                     ),
                     Ok(response) => (response, None),
-                    Err(error)
-                        if error.is::<api::ResetRejected>()
-                            || (attempt == 1 && error.is::<api::AuthExpired>()) =>
-                    {
-                        (
-                            api::ConsumeResetResponse {
-                                code: api::ConsumeResetCode::Unknown,
-                                windows_reset: 0,
-                            },
-                            Some(format!("{error:#}")),
-                        )
+                    Err(api::ResetConsumeError::AuthExpired) if attempt == 0 => {
+                        return AttemptOutcome::RetryAuth;
                     }
-                    Err(error) => return Err(error),
+                    Err(
+                        error @ (api::ResetConsumeError::Rejected(_)
+                        | api::ResetConsumeError::AuthExpired),
+                    ) => (
+                        api::ConsumeResetResponse {
+                            code: api::ConsumeResetCode::Unknown,
+                            windows_reset: 0,
+                        },
+                        Some(error.to_string()),
+                    ),
+                    Err(api::ResetConsumeError::Other(error)) => {
+                        return AttemptOutcome::Done(Err(error.into()));
+                    }
                 };
-                let completed = journal
-                    .pending
-                    .take()
-                    .context("missing redemption journal")?;
-                journal.complete(
+                let Some(completed) = journal.pending.take() else {
+                    return AttemptOutcome::Done(Err(anyhow::anyhow!(
+                        "missing redemption journal"
+                    )
+                    .into()));
+                };
+                if let Err(error) = journal.complete(
                     completed
                         .joined_requests
                         .into_iter()
                         .chain([completed.request_id, request.redeem_request_id.clone()]),
                     &response,
-                )?;
-                crate::store::atomic_write(&path, &serde_json::to_vec(&journal)?)?;
-                if let Some(reason) = rejection {
-                    return Err(TerminalRejection(reason).into());
+                ) {
+                    return AttemptOutcome::Done(Err(error.into()));
                 }
-                Ok(response)
+                if let Err(error) = serde_json::to_vec(&journal)
+                    .map_err(ResetError::from)
+                    .and_then(|bytes| {
+                        crate::store::atomic_write(&path, &bytes).map_err(ResetError::from)
+                    })
+                {
+                    return AttemptOutcome::Done(Err(error));
+                }
+                if let Some(reason) = rejection {
+                    return AttemptOutcome::Done(Err(ResetError::TerminalRejection(reason)));
+                }
+                AttemptOutcome::Done(Ok(response))
             }
             .await;
-            if attempt == 0
-                && result
-                    .as_ref()
-                    .is_err_and(|e: &anyhow::Error| e.is::<api::AuthExpired>())
-            {
-                token_request = TokenRequest {
-                    previous_revision: Some(token.revision),
-                    account_id: Some(token.chatgpt_account_id),
-                    ..Default::default()
-                };
-                continue;
+            match outcome {
+                AttemptOutcome::RetryAuth => {
+                    token_request = TokenRequest {
+                        previous_revision: Some(token.revision),
+                        account_id: Some(token.chatgpt_account_id),
+                        ..Default::default()
+                    };
+                    continue;
+                }
+                AttemptOutcome::Done(result) => return result,
             }
-            return result;
         }
         unreachable!("bounded authentication retry returns on its second attempt")
     }
