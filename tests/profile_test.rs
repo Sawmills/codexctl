@@ -66,6 +66,25 @@ fn delete_profile() {
 }
 
 #[test]
+fn delete_profile_clears_active_marker_only_for_deleted_alias() {
+    let (_tmp, paths) = setup_test_env();
+    let auth_src = paths.codex_auth_json();
+
+    profile::save_profile_to(&paths, "active-one", Some("a@test.com"), &auth_src).unwrap();
+    profile::save_profile_to(&paths, "other-one", Some("b@test.com"), &auth_src).unwrap();
+    profile::set_active_from(&paths, "active-one").unwrap();
+
+    profile::delete_profile_from(&paths, "other-one").unwrap();
+    assert_eq!(
+        profile::get_active_from(&paths).unwrap().as_deref(),
+        Some("active-one")
+    );
+
+    profile::delete_profile_from(&paths, "active-one").unwrap();
+    assert_eq!(profile::get_active_from(&paths).unwrap(), None);
+}
+
+#[test]
 fn switch_copies_auth_json() {
     let (_tmp, paths) = setup_test_env();
 

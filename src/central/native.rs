@@ -1,78 +1,53 @@
 //! Native TUI credentials through Codex's command-backed provider authentication.
 use super::loans::AccountRef;
 use super::{
-    server::{TokenRequest, TokenResponse},
+    owner::{TokenRequest, TokenResponse},
     vault,
 };
 use crate::config::{codex_config_path as config_path, write_codex_config as write_config};
 use crate::{api, config, store};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{Item, value};
 
 mod app_auth;
+mod config_file;
+mod history;
 mod launch;
-pub use app_auth::{
-    AppAuthAction, AppAuthSnapshot, refuse_app_auth, refuse_while_enabled, run as run_app_auth,
+pub(crate) use app_auth::{
+    AppAuthAction, refuse_app_auth, refuse_while_enabled, run as run_app_auth,
     snapshot as app_auth_snapshot,
 };
+use config_file::{
+    Activation, ActivationRollback, document, prepare_provider_document, read_optional_file,
+    remove_pointer_then_marker_audited, restore_config, rollback_or_context,
+    write_pointer_with_rollback,
+};
+#[cfg(test)]
+use config_file::{
+    remove_active_pointer_with, remove_pointer_then_marker_with, restore_active_pointer,
+    write_pointer_after_connection,
+};
+pub(crate) use history::print_history;
+#[cfg(test)]
+use history::{
+    ACTIVE_HISTORY, ACTIVE_HISTORY_LIMIT, ACTIVE_HISTORY_ROTATED, ActiveHistoryEntry,
+    render_parent_cmd,
+};
+use history::{PointerCause, append_active_history, remove_active_pointer_audited};
 pub(super) use launch::LaunchSignals;
 #[cfg(feature = "central-prototype")]
-pub use launch::pinned_arguments;
+pub(crate) use launch::pinned_arguments;
 pub(super) use launch::sweep_stale_launches;
-pub use launch::{PinnedLaunch, launch_owners, prepare_included_codex, run_pinned_codex};
+pub(crate) use launch::{PinnedLaunch, launch_owners, prepare_included_codex, run_pinned_codex};
 
 pub(super) const PROVIDER: &str = "codexctl-central";
 const ACTIVE_POINTER: &str = ".active-account";
-const ACTIVE_HISTORY: &str = "active-history.jsonl";
-const ACTIVE_HISTORY_ROTATED: &str = "active-history.jsonl.1";
-const ACTIVE_HISTORY_LIMIT: u64 = 1024 * 1024;
 const BILLING_SWITCH_NOTICE: &str = "ALL running Codex sessions on this machine will also move to this account within 60 seconds and may bill credits.";
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PointerCause {
-    Use,
-    UseAuto,
-    Recovery,
-    Rollback,
-    Deactivate,
-    Rename,
-}
-
-impl PointerCause {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Use => "use",
-            Self::UseAuto => "use-auto",
-            Self::Recovery => "recovery",
-            Self::Rollback => "rollback",
-            Self::Deactivate => "deactivate",
-            Self::Rename => "rename",
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct ActiveHistoryEntry {
-    at: String,
-    from_alias: Option<String>,
-    to_alias: Option<String>,
-    cause: String,
-    pid: u32,
-    ppid: u32,
-    parent_cmd: String,
-    tty: Option<String>,
-    codexctl_version: String,
-}
 
 fn billing_switch_prompt() -> String {
     format!("This remote account may bill credits. {BILLING_SWITCH_NOTICE} Switch?")
@@ -104,248 +79,8 @@ struct Connection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     loan_id: Option<String>,
 }
-#[derive(Serialize, Deserialize)]
-struct Activation {
-    home: PathBuf,
-    original_provider: Option<String>,
-}
 fn root() -> Result<PathBuf> {
     Ok(config::default_paths()?.codexctl_dir().join("central"))
-}
-fn alias_from_pointer_bytes(bytes: Option<&[u8]>) -> Option<String> {
-    let raw = std::str::from_utf8(bytes?).ok()?;
-    let alias = raw.trim();
-    if alias.is_empty()
-        || (raw != alias && raw != format!("{alias}\n") && raw != format!("{alias}\r\n"))
-    {
-        return None;
-    }
-    AccountRef::parse(alias)
-        .ok()
-        .map(|reference| reference.name())
-}
-
-fn render_parent_cmd(args: &[String]) -> String {
-    let mut rendered = Vec::new();
-    let mut redact = false;
-    for arg in args.iter().flat_map(|arg| arg.split_whitespace()) {
-        let lower = arg.to_ascii_lowercase();
-        if redact {
-            rendered.push("<redacted>".to_owned());
-            redact = lower == "bearer";
-        } else if lower == "bearer" {
-            rendered.push("<redacted>".to_owned());
-            redact = true;
-        } else {
-            let (name, value) = lower.split_once('=').unwrap_or((lower.as_str(), ""));
-            let sensitive_name = name
-                .trim_start_matches('-')
-                .trim_end_matches(':')
-                .replace('-', "");
-            let sensitive = matches!(
-                sensitive_name.as_str(),
-                "token"
-                    | "password"
-                    | "secret"
-                    | "key"
-                    | "apikey"
-                    | "accesstoken"
-                    | "refreshtoken"
-                    | "authorization"
-                    | "credential"
-            );
-            if !value.is_empty() && sensitive {
-                rendered.push(format!("{name}=<redacted>"));
-            } else {
-                redact = sensitive && value.is_empty();
-                if lower.split('.').count() == 3 && arg.len() > 30 {
-                    rendered.push("<redacted>".to_owned());
-                } else {
-                    rendered.push(arg.to_owned());
-                }
-            }
-        }
-    }
-    // Keep only the executable token. The remaining parent argv is open-ended
-    // shell input and cannot be made secret-safe with a finite denylist.
-    rendered
-        .into_iter()
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .take(200)
-        .collect()
-}
-
-fn parent_cmd() -> String {
-    #[cfg(unix)]
-    let ppid = unsafe { libc::getppid() };
-    #[cfg(not(unix))]
-    let ppid = 0;
-    #[cfg(unix)]
-    let args = fs::read(format!("/proc/{ppid}/cmdline"))
-        .ok()
-        .filter(|bytes| !bytes.is_empty())
-        .map(|bytes| {
-            bytes
-                .split(|byte| *byte == 0)
-                .filter(|arg| !arg.is_empty())
-                .map(|arg| String::from_utf8_lossy(arg).into_owned())
-                .collect::<Vec<_>>()
-        })
-        .or_else(|| {
-            std::process::Command::new("ps")
-                .args(["-p", &ppid.to_string(), "-o", "command="])
-                .output()
-                .ok()
-                .filter(|output| output.status.success())
-                .map(|output| {
-                    String::from_utf8_lossy(&output.stdout)
-                        .split_whitespace()
-                        .map(str::to_owned)
-                        .collect()
-                })
-        })
-        .unwrap_or_default();
-    #[cfg(not(unix))]
-    let args: Vec<String> = Vec::new();
-    render_parent_cmd(&args)
-}
-
-fn tty_path() -> Option<String> {
-    #[cfg(unix)]
-    {
-        let mut bytes = [0u8; 256];
-        let result = unsafe { libc::ttyname_r(0, bytes.as_mut_ptr().cast(), bytes.len()) };
-        if result == 0 {
-            let end = bytes
-                .iter()
-                .position(|byte| *byte == 0)
-                .unwrap_or(bytes.len());
-            return std::str::from_utf8(&bytes[..end]).ok().map(str::to_owned);
-        }
-    }
-    None
-}
-
-fn append_active_history(
-    history_root: &Path,
-    from_alias: Option<String>,
-    to_alias: Option<String>,
-    cause: PointerCause,
-) -> Result<()> {
-    store::ensure_private_dir(history_root)?;
-    let path = history_root.join(ACTIVE_HISTORY);
-    if path
-        .metadata()
-        .is_ok_and(|metadata| metadata.len() >= ACTIVE_HISTORY_LIMIT)
-    {
-        let rotated = history_root.join(ACTIVE_HISTORY_ROTATED);
-        match fs::remove_file(&rotated) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        fs::rename(&path, &rotated)?;
-        #[cfg(unix)]
-        fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600))?;
-    }
-    let entry = ActiveHistoryEntry {
-        at: chrono::Utc::now().to_rfc3339(),
-        from_alias,
-        to_alias,
-        cause: cause.as_str().to_owned(),
-        pid: std::process::id(),
-        ppid: {
-            #[cfg(unix)]
-            {
-                unsafe { libc::getppid() as u32 }
-            }
-            #[cfg(not(unix))]
-            {
-                0
-            }
-        },
-        parent_cmd: parent_cmd(),
-        tty: tty_path(),
-        codexctl_version: env!("CARGO_PKG_VERSION").to_owned(),
-    };
-    let bytes = serde_json::to_vec(&entry)?;
-    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-    #[cfg(unix)]
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(&bytes)?;
-    file.write_all(b"\n")?;
-    file.sync_all()?;
-    sync_history_directory(history_root)?;
-    Ok(())
-}
-
-fn sync_history_directory(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    fs::File::open(path)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
-fn remove_active_pointer_audited(pointer: &Path, cause: PointerCause) -> Result<()> {
-    let previous = read_optional_file(pointer)?;
-    remove_active_pointer_with(pointer, |path| fs::remove_file(path))?;
-    if previous.is_some() {
-        let append = append_active_history(
-            pointer.parent().context("active pointer has no parent")?,
-            alias_from_pointer_bytes(previous.as_deref()),
-            None,
-            cause,
-        );
-        if let Err(error) = append {
-            let rollback = previous
-                .as_deref()
-                .map(|bytes| store::atomic_write(pointer, bytes))
-                .transpose();
-            return match rollback {
-                Ok(_) => Err(error),
-                Err(rollback_error) => Err(error.context(format!(
-                    "active account pointer rollback failed: {rollback_error:#}"
-                ))),
-            };
-        }
-    }
-    Ok(())
-}
-
-pub fn print_history(limit: usize, json: bool) -> Result<()> {
-    let history_root = root()?;
-    let _lock = native_lock(&history_root)?;
-    let mut entries = Vec::new();
-    for path in [
-        history_root.join(ACTIVE_HISTORY_ROTATED),
-        history_root.join(ACTIVE_HISTORY),
-    ] {
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("failed to read {}", path.display()));
-            }
-        };
-        for line in text.lines() {
-            if let Ok(entry) = serde_json::from_str::<ActiveHistoryEntry>(line) {
-                entries.push(entry);
-            }
-        }
-    }
-    let start = entries.len().saturating_sub(limit);
-    let entries = &entries[start..];
-    if json {
-        println!("{}", serde_json::to_string_pretty(entries)?);
-    } else {
-        for entry in entries {
-            println!("{}", serde_json::to_string(entry)?);
-        }
-    }
-    Ok(())
 }
 fn connection_path(alias: &str) -> Result<PathBuf> {
     let reference = AccountRef::parse(alias)?;
@@ -377,212 +112,7 @@ pub(super) fn native_lock(directory: &Path) -> Result<vault::Lock> {
         }
     }
 }
-fn restore_active_pointer(pointer: &Path, previous_pointer: Option<&[u8]>) -> Result<()> {
-    let current = read_optional_file(pointer)?;
-    if current.as_deref() == previous_pointer {
-        return Ok(());
-    }
-    match previous_pointer {
-        Some(bytes) => {
-            store::atomic_write(pointer, bytes)?;
-            append_active_history(
-                pointer.parent().context("active pointer has no parent")?,
-                alias_from_pointer_bytes(current.as_deref()),
-                alias_from_pointer_bytes(Some(bytes)),
-                PointerCause::Rollback,
-            )
-        }
-        None => {
-            remove_active_pointer_with(pointer, |path| std::fs::remove_file(path))?;
-            append_active_history(
-                pointer.parent().context("active pointer has no parent")?,
-                alias_from_pointer_bytes(current.as_deref()),
-                None,
-                PointerCause::Rollback,
-            )
-        }
-    }
-}
-fn read_optional_file(path: &Path) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-fn restore_optional_file(path: &Path, previous: Option<&[u8]>) -> Result<()> {
-    match previous {
-        Some(bytes) => store::atomic_write(path, bytes),
-        None => match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        },
-    }
-}
-fn restore_config(path: &Path, previous: Option<&[u8]>, attempted: &[u8]) -> Result<()> {
-    let current = match std::fs::read(path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    if current.as_deref() == previous {
-        return Ok(());
-    }
-    if current.as_deref() != Some(attempted) {
-        bail!("Codex configuration changed during activation; preserving the newer file");
-    }
-    match previous {
-        Some(bytes) => write_config(path, bytes),
-        None => restore_optional_file(path, None),
-    }
-}
-struct ActivationRollback<'a> {
-    connection_path: &'a Path,
-    previous_connection: &'a [u8],
-    config: &'a Path,
-    previous_config: Option<&'a [u8]>,
-    attempted_config: &'a [u8],
-    marker: &'a Path,
-    previous_marker: Option<&'a [u8]>,
-    pointer: &'a Path,
-    previous_pointer: Option<&'a [u8]>,
-}
-fn rollback_activation(state: ActivationRollback<'_>) -> Result<()> {
-    let mut failures = Vec::new();
-    if let Err(error) = restore_active_pointer(state.pointer, state.previous_pointer) {
-        failures.push(format!("active account pointer: {error:#}"));
-    }
-    if let Err(error) = restore_config(state.config, state.previous_config, state.attempted_config)
-    {
-        failures.push(format!("Codex configuration: {error:#}"));
-    }
-    if let Err(error) = restore_optional_file(state.marker, state.previous_marker) {
-        failures.push(format!("remote activation marker: {error:#}"));
-    }
-    if let Err(error) = store::atomic_write(state.connection_path, state.previous_connection) {
-        failures.push(format!("saved remote connection: {error:#}"));
-    }
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        bail!("activation rollback failed: {}", failures.join("; "))
-    }
-}
-fn write_pointer_after_connection(
-    connection_path: &Path,
-    expected_connection: &Connection,
-    pointer: &Path,
-    pointer_bytes: &[u8],
-    write_pointer: impl FnOnce(&Path, &[u8]) -> Result<()>,
-) -> Result<()> {
-    let saved = read_connection(connection_path)?;
-    if saved != *expected_connection {
-        bail!("activation approval was not saved before moving the active account pointer");
-    }
-    write_pointer(pointer, pointer_bytes)
-}
-fn write_pointer_with_rollback(
-    connection_path: &Path,
-    expected_connection: &Connection,
-    pointer: &Path,
-    pointer_bytes: &[u8],
-    previous_pointer: Option<&[u8]>,
-    cause: PointerCause,
-    write_pointer: impl FnOnce(&Path, &[u8]) -> Result<()>,
-) -> Result<()> {
-    if previous_pointer == Some(pointer_bytes) {
-        let saved = read_connection(connection_path)?;
-        if saved != *expected_connection {
-            bail!("activation approval was not saved before moving the active account pointer");
-        }
-        return Ok(());
-    }
-    if let Err(error) = write_pointer_after_connection(
-        connection_path,
-        expected_connection,
-        pointer,
-        pointer_bytes,
-        write_pointer,
-    ) {
-        return match restore_active_pointer(pointer, previous_pointer) {
-            Ok(()) => Err(error),
-            Err(rollback_error) => Err(error.context(format!(
-                "active account pointer rollback failed: {rollback_error:#}"
-            ))),
-        };
-    }
-    if let Err(error) = append_active_history(
-        pointer.parent().context("active pointer has no parent")?,
-        alias_from_pointer_bytes(previous_pointer),
-        alias_from_pointer_bytes(Some(pointer_bytes)),
-        cause,
-    ) {
-        let rollback = restore_active_pointer(pointer, previous_pointer);
-        return match rollback {
-            Ok(()) => Err(error),
-            Err(rollback_error) => Err(error.context(format!(
-                "active account pointer rollback failed: {rollback_error:#}"
-            ))),
-        };
-    }
-    Ok(())
-}
-fn rollback_or_context(error: anyhow::Error, state: ActivationRollback<'_>) -> anyhow::Error {
-    match rollback_activation(state) {
-        Ok(()) => error,
-        Err(rollback_error) => {
-            error.context(format!("activation rollback failed: {rollback_error:#}"))
-        }
-    }
-}
-fn remove_active_pointer_with(
-    pointer: &Path,
-    remove: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<()> {
-    match remove(pointer) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| {
-            format!(
-                "failed to remove active account pointer {}",
-                pointer.display()
-            )
-        }),
-    }
-}
-#[cfg(test)]
-fn remove_pointer_then_marker_with(
-    pointer: &Path,
-    marker: &Path,
-    remove_pointer: impl FnOnce(&Path) -> std::io::Result<()>,
-    remove_marker: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<()> {
-    remove_active_pointer_with(pointer, remove_pointer)?;
-    remove_marker(marker).context("failed to remove prepared remote activation")?;
-    Ok(())
-}
-fn remove_pointer_then_marker_audited(
-    pointer: &Path,
-    marker: &Path,
-    cause: PointerCause,
-) -> Result<()> {
-    let previous = read_optional_file(pointer)?;
-    remove_active_pointer_audited(pointer, cause)?;
-    if let Err(error) =
-        std::fs::remove_file(marker).context("failed to remove prepared remote activation")
-    {
-        let rollback = restore_active_pointer(pointer, previous.as_deref());
-        return match rollback {
-            Ok(()) => Err(error),
-            Err(rollback_error) => Err(error.context(format!(
-                "deactivation pointer rollback failed: {rollback_error:#}"
-            ))),
-        };
-    }
-    Ok(())
-}
-pub fn require_local_mode() -> Result<()> {
+pub(crate) fn require_local_mode() -> Result<()> {
     require_local_mode_from(&config::default_paths()?)
 }
 fn require_local_mode_from(paths: &config::Paths) -> Result<()> {
@@ -607,12 +137,12 @@ fn require_local_mode_from(paths: &config::Paths) -> Result<()> {
 }
 
 #[must_use = "keep this guard alive for the complete local credential operation"]
-pub struct LocalOperation {
+pub(crate) struct LocalOperation {
     _guard: std::fs::File,
     paths: config::Paths,
 }
 
-pub fn local_operation(paths: &config::Paths) -> Result<LocalOperation> {
+pub(crate) fn local_operation(paths: &config::Paths) -> Result<LocalOperation> {
     require_local_mode_from(paths)?;
     let operation = local_lease(paths)?;
     operation.revalidate()?;
@@ -620,7 +150,7 @@ pub fn local_operation(paths: &config::Paths) -> Result<LocalOperation> {
 }
 
 /// Restore the local provider and retain a lease through its credential swap.
-pub fn local_selection() -> Result<LocalOperation> {
+pub(crate) fn local_selection() -> Result<LocalOperation> {
     let operation = local_lease(&config::default_paths()?)?;
     deactivate()?;
     operation.revalidate()?;
@@ -680,7 +210,7 @@ fn spawn_child_with_lease(
 }
 
 /// Whether this home's active provider is the account server.
-pub fn central_active() -> Result<bool> {
+pub(crate) fn central_active() -> Result<bool> {
     let paths = config::default_paths()?;
     let marker = paths.codexctl_dir().join("central/.native-active.json");
     if !marker.try_exists()? {
@@ -695,7 +225,7 @@ pub fn central_active() -> Result<bool> {
 /// Reject resuming a saved session whose rollout records another provider
 /// before launching `codexctl-central`, since Codex >= 0.171 refuses to change
 /// `model_provider` on `thread/resume`.
-pub fn require_central_resume_compatible(
+pub(crate) fn require_central_resume_compatible(
     home: &Path,
     args: &[String],
     pinned_alias: Option<&str>,
@@ -713,7 +243,7 @@ pub fn require_central_resume_compatible(
 
 /// Launch the active server account with `codexctl-central`.
 /// Local account launches remain the caller's responsibility.
-pub fn run_codex(args: &[String]) -> Result<Option<i32>> {
+pub(crate) fn run_codex(args: &[String]) -> Result<Option<i32>> {
     use std::os::unix::process::ExitStatusExt;
     let paths = config::default_paths()?;
     let directory = paths.codexctl_dir().join("central");
@@ -1242,7 +772,7 @@ fn token_needs_refresh(path: &Path, connection: &Connection) -> Result<bool> {
         .is_some_and(|expiry| expiry.saturating_sub(chrono::Utc::now().timestamp()) < 3600))
 }
 
-pub fn print_token(path: &Path) -> Result<()> {
+pub(crate) fn print_token(path: &Path) -> Result<()> {
     if let Some(pinned) = launch::inherited_connection()?
         && pinned != path
     {
@@ -1272,7 +802,7 @@ pub fn print_token(path: &Path) -> Result<()> {
     let _lock = native_lock(directory)?;
     finish_token(path, &connection, token, None)
 }
-pub fn print_active_token() -> Result<()> {
+pub(crate) fn print_active_token() -> Result<()> {
     if let Some(path) = launch::inherited_connection()? {
         return print_token(&path);
     }
@@ -1297,16 +827,8 @@ pub fn print_active_token() -> Result<()> {
     let _lock = native_lock(&directory)?;
     finish_token(&path, &connection, token, Some(&alias))
 }
-fn document(home: &Path) -> Result<DocumentMut> {
-    match std::fs::read_to_string(home.join("config.toml")) {
-        Ok(text) => Ok(text.parse()?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DocumentMut::new()),
-        Err(e) => Err(e.into()),
-    }
-}
-
 /// Change the host relay route without touching account or billing selection.
-pub fn configure_relay(listen: Option<std::net::SocketAddr>) -> Result<()> {
+pub(crate) fn configure_relay(listen: Option<std::net::SocketAddr>) -> Result<()> {
     if std::env::var_os("CODEX_HOME").is_some()
         || std::env::var_os("CODEXCTL_PINNED_ALIAS").is_some()
     {
@@ -1324,7 +846,7 @@ pub fn configure_relay(listen: Option<std::net::SocketAddr>) -> Result<()> {
 }
 
 /// Resolve explicit unmigrated local names without requiring an online catalog.
-pub fn known_local_alias(alias: &str) -> Result<bool> {
+pub(crate) fn known_local_alias(alias: &str) -> Result<bool> {
     if AccountRef::parse(alias)?.is_borrowed() {
         return Ok(false);
     }
@@ -1340,17 +862,35 @@ pub fn known_local_alias(alias: &str) -> Result<bool> {
     Ok(false)
 }
 
-pub fn activate(
+pub(crate) fn activate(
     alias: Option<&str>,
     allow_billing: bool,
     allow_resets: bool,
     restart_daemon: bool,
 ) -> Result<bool> {
-    let mut selection = crate::outcomes::SelectionReceipt::default();
-    if super::service_account::enabled()? {
-        bail!("service jobs cannot activate the host account; run codexctl codex instead");
-    }
-    let explicit = alias.is_some();
+    let receipt_root = config::default_paths()?.codexctl_dir();
+    crate::outcomes::with_selection_receipt(&receipt_root, |selection| {
+        activate_with_receipt(
+            alias,
+            allow_billing,
+            allow_resets,
+            restart_daemon,
+            selection,
+        )
+    })
+}
+
+struct ActivationTarget {
+    alias: String,
+    catalog: Option<super::remote::Catalog>,
+    redeem_reset: bool,
+    path: PathBuf,
+}
+
+fn resolve_activation_target(
+    alias: Option<&str>,
+    allow_resets: bool,
+) -> Result<Option<ActivationTarget>> {
     // A borrowed reference is matched in its normalized, lowercase form.
     let normalized = alias
         .map(|alias| {
@@ -1367,7 +907,7 @@ pub fn activate(
     if let Some(alias) = alias
         && known_local_alias(alias)?
     {
-        return Ok(false);
+        return Ok(None);
     }
     let catalog = super::remote::catalog()?;
     let mut redeem_reset = false;
@@ -1394,7 +934,7 @@ pub fn activate(
         None => {
             let directory = root()?;
             if !directory.try_exists()? {
-                return Ok(false);
+                return Ok(None);
             }
             let candidates = std::fs::read_dir(&directory)?
                 .collect::<std::io::Result<Vec<_>>>()?
@@ -1407,7 +947,7 @@ pub fn activate(
                 })
                 .collect::<Vec<_>>();
             if candidates.is_empty() {
-                return Ok(false);
+                return Ok(None);
             }
             if candidates.len() != 1 {
                 bail!("multiple remote accounts registered; select an explicit alias");
@@ -1419,8 +959,7 @@ pub fn activate(
                 .to_owned()
         }
     };
-    let alias = selected.as_str();
-    let path = connection_path(alias)?;
+    let path = connection_path(&selected)?;
     if (catalog.is_some() || path.try_exists()?)
         && (std::env::var_os("CODEX_HOME").is_some()
             || std::env::var_os("CODEXCTL_PINNED_ALIAS").is_some())
@@ -1428,8 +967,107 @@ pub fn activate(
         bail!("remote activation refuses an inherited or pinned Codex home");
     }
     if catalog.is_none() && !path.try_exists()? {
-        return Ok(false);
+        return Ok(None);
     }
+    Ok(Some(ActivationTarget {
+        alias: selected,
+        catalog,
+        redeem_reset,
+        path,
+    }))
+}
+
+fn enforce_activation_billing_policy(
+    alias: &str,
+    token: &TokenResponse,
+    explicit: bool,
+    allow_billing: bool,
+    redeem_reset: bool,
+) -> Result<bool> {
+    let usage_based = token.billing_class != Some(api::BillingClass::RateLimited);
+    if redeem_reset
+        && !token
+            .chatgpt_plan_type
+            .as_deref()
+            .is_some_and(api::is_known_rate_limited_plan)
+    {
+        bail!("automatic reset selection refuses usage-based or unknown plans");
+    }
+    if usage_based && !explicit && !redeem_reset {
+        bail!("automatic remote selection refuses usage-based or unknown billing");
+    }
+    // Automatic selection rechecks the borrower backoff on fresh usage.
+    if !explicit
+        && AccountRef::parse(alias)?.is_borrowed()
+        && !super::loans::token_below_borrower_backoff(token.statusline_usage.as_ref())
+    {
+        bail!(
+            "borrowed account {alias} reached the borrower backoff; the lender's lanes come first"
+        );
+    }
+    if usage_based && !allow_billing && !redeem_reset {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() {
+            bail!(
+                "remote account may bill credits; {BILLING_SWITCH_NOTICE} Use --allow-billing explicitly"
+            );
+        }
+        if !dialoguer::Confirm::new()
+            .with_prompt(billing_switch_prompt())
+            .default(false)
+            .interact()?
+        {
+            bail!("remote billing switch declined");
+        }
+    }
+    Ok(usage_based)
+}
+
+fn redeem_reset_and_confirm_included(alias: &str, connection: &Connection) -> Result<()> {
+    let response = super::remote::redeem_reset(alias)?;
+    if !matches!(
+        response.code,
+        api::ConsumeResetCode::Reset | api::ConsumeResetCode::AlreadyRedeemed
+    ) {
+        bail!("banked reset did not clear the account's exhausted window");
+    }
+    eprintln!("codexctl: redeemed a banked reset for {alias}; checking included usage");
+    for attempt in 0..4 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let refreshed = fetch(connection, false)
+            .context("a reset was redeemed, but activation could not confirm included usage; wait and retry codexctl use without --allow-resets")?;
+        if refreshed.billing_class == Some(api::BillingClass::RateLimited) {
+            return Ok(());
+        }
+    }
+    bail!(
+        "a reset was redeemed, but included usage is not yet confirmed; activation was not completed; wait and retry codexctl use without --allow-resets"
+    )
+}
+
+fn activate_with_receipt(
+    alias: Option<&str>,
+    allow_billing: bool,
+    allow_resets: bool,
+    restart_daemon: bool,
+    selection: &mut crate::outcomes::SelectionReceipt,
+) -> Result<bool> {
+    if super::service_account::enabled()? {
+        bail!("service jobs cannot activate the host account; run codexctl codex instead");
+    }
+    let explicit = alias.is_some();
+    let Some(ActivationTarget {
+        alias: selected,
+        catalog,
+        redeem_reset,
+        path,
+    }) = resolve_activation_target(alias, allow_resets)?
+    else {
+        return Ok(false);
+    };
+    let alias = selected.as_str();
     let paths = config::default_paths()?;
     let directory = root()?;
     let shared = vault::mode_lock(&directory, vault::LockMode::Shared)?;
@@ -1490,42 +1128,8 @@ pub fn activate(
         connection.revision = String::new();
     }
     let token = fetch(&connection, false)?;
-    let usage_based = token.billing_class != Some(api::BillingClass::RateLimited);
-    if redeem_reset
-        && !token
-            .chatgpt_plan_type
-            .as_deref()
-            .is_some_and(api::is_known_rate_limited_plan)
-    {
-        bail!("automatic reset selection refuses usage-based or unknown plans");
-    }
-    if usage_based && !explicit && !redeem_reset {
-        bail!("automatic remote selection refuses usage-based or unknown billing");
-    }
-    // Automatic selection rechecks the borrower backoff on fresh usage.
-    if !explicit
-        && AccountRef::parse(alias)?.is_borrowed()
-        && !super::loans::token_below_borrower_backoff(token.statusline_usage.as_ref())
-    {
-        bail!(
-            "borrowed account {alias} reached the borrower backoff; the lender's lanes come first"
-        );
-    }
-    if usage_based && !allow_billing && !redeem_reset {
-        use std::io::IsTerminal;
-        if !std::io::stdin().is_terminal() {
-            bail!(
-                "remote account may bill credits; {BILLING_SWITCH_NOTICE} Use --allow-billing explicitly"
-            );
-        }
-        if !dialoguer::Confirm::new()
-            .with_prompt(billing_switch_prompt())
-            .default(false)
-            .interact()?
-        {
-            bail!("remote billing switch declined");
-        }
-    }
+    let usage_based =
+        enforce_activation_billing_policy(alias, &token, explicit, allow_billing, redeem_reset)?;
     let approve_billing = usage_based && !redeem_reset;
     let paths = config::default_paths()?;
     // Listener proof performs network I/O. Do it before native/store locks;
@@ -1552,102 +1156,11 @@ pub fn activate(
     if !home.try_exists()? {
         store::ensure_private_dir(&home)?;
     }
-    let mut doc = document(&home)?;
-    if let Some(selected_profile) = doc.get("profile").and_then(Item::as_str)
-        && doc
-            .get("profiles")
-            .and_then(|profiles| profiles.get(selected_profile))
-            .and_then(|profile| profile.get("model_provider"))
-            .is_some()
-    {
-        bail!(
-            "selected Codex profile overrides model_provider; remove that override before remote activation"
-        );
-    }
     let marker = root()?.join(".native-active.json");
     let pointer = active_pointer_path()?;
-    let previous_pointer = match std::fs::read(&pointer) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    // Disconnect or local selection can restore the provider during token fetch.
-    // A shared lease must never turn that into a fresh activation from local mode.
-    if switching_server && !marker.try_exists()? {
-        bail!("remote provider was disconnected during selection; retry codexctl use");
-    }
-    let activation = if marker.try_exists()? {
-        let active: Activation = serde_json::from_slice(&vault::private_read(&marker)?)?;
-        if active.home != home {
-            bail!("remote provider is active in another Codex home");
-        }
-        if doc.get("model_provider").and_then(Item::as_str) != Some(PROVIDER) {
-            bail!("Codex provider changed since remote activation; reconcile configuration first");
-        }
-        active
-    } else {
-        if doc
-            .get("model_providers")
-            .and_then(|t| t.get(PROVIDER))
-            .is_some()
-        {
-            bail!("reserved central provider already exists");
-        }
-        Activation {
-            home: home.clone(),
-            original_provider: doc
-                .get("model_provider")
-                .map(|i| i.as_str().context("model_provider must be a string"))
-                .transpose()?
-                .map(str::to_owned),
-        }
-    };
-    let helper = std::env::current_exe()?;
-    let existing_provider = doc
-        .get("model_providers")
-        .and_then(|providers| providers.get(PROVIDER))
-        .cloned();
-    let mut provider = Table::new();
-    let route = crate::relay::central_provider(&paths, None, None, &route_proof)?;
-    let stream_retries = existing_provider
-        .as_ref()
-        .and_then(|item| item.get("stream_max_retries"))
-        .and_then(Item::as_integer)
-        .unwrap_or(12);
-    provider["name"] = value("Central Codex");
-    provider["base_url"] = value(route.url);
-    provider["http_headers"] = value(route.headers);
-    provider["wire_api"] = value("responses");
-    provider["requires_openai_auth"] = value(false);
-    provider["auth"]["command"] = value(helper.to_str().context("helper path must be UTF-8")?);
-    let mut args = toml_edit::Array::new();
-    args.push("central-token");
-    args.push("--active");
-    provider["auth"]["args"] = value(args);
-    // Codex checks cached helper-token age before requests. This bounds normal
-    // reuse to one minute; it does not cancel in-flight work or revoke tokens.
-    provider["auth"]["refresh_interval_ms"] = value(60_000);
-    provider["auth"]["timeout_ms"] = value(210_000);
-    // These limits cover 5xx responses, dropped streams and network errors.
-    // Codex does not retry an HTTP 429 or a "model at capacity" stop unless
-    // the server sends retry advice; `codexctl relay` adds that advice.
-    // Preserve stream limits: Codex also uses them for unrelated failures
-    // whose client backoff is unbounded.
-    provider["request_max_retries"] = existing_provider
-        .as_ref()
-        .and_then(|item| item.get("request_max_retries"))
-        .cloned()
-        .unwrap_or_else(|| value(12));
-    provider["stream_max_retries"] = value(stream_retries);
-    if let Some(inline) = doc.get("model_providers").and_then(Item::as_inline_table) {
-        doc["model_providers"] = Item::Table(inline.clone().into_table());
-    } else if doc.get("model_providers").is_none() {
-        doc["model_providers"] = Item::Table(Table::new());
-    } else if !doc["model_providers"].is_table() {
-        bail!("model_providers must be a table");
-    }
-    doc["model_provider"] = value(PROVIDER);
-    doc["model_providers"][PROVIDER] = Item::Table(provider);
+    let previous_pointer = read_optional_file(&pointer)?;
+    let (doc, activation) =
+        prepare_provider_document(&paths, &home, &marker, switching_server, &route_proof)?;
     let latest = read_connection(&path)?;
     if latest.server != connection.server
         || latest.account_id != read_account_id
@@ -1680,81 +1193,25 @@ pub fn activate(
     // All local refusal checks have passed. Hold both mutation locks through the
     // spend and activation so another local command cannot invalidate the checks.
     if redeem_reset {
-        let response = super::remote::redeem_reset(alias)?;
-        if !matches!(
-            response.code,
-            api::ConsumeResetCode::Reset | api::ConsumeResetCode::AlreadyRedeemed
-        ) {
-            bail!("banked reset did not clear the account's exhausted window");
-        }
-        eprintln!("codexctl: redeemed a banked reset for {alias}; checking included usage");
-        let mut included = false;
-        for attempt in 0..4 {
-            if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_secs(1));
-            }
-            let refreshed = fetch(&connection, false)
-                .context("a reset was redeemed, but activation could not confirm included usage; wait and retry codexctl use without --allow-resets")?;
-            if refreshed.billing_class == Some(api::BillingClass::RateLimited) {
-                included = true;
-                break;
-            }
-        }
-        if !included {
-            bail!(
-                "a reset was redeemed, but included usage is not yet confirmed; activation was not completed; wait and retry codexctl use without --allow-resets"
-            );
-        }
+        redeem_reset_and_confirm_included(alias, &connection)?;
     }
-    if let Err(error) = save_connection(&path, &connection) {
-        return Err(rollback_or_context(
-            error,
-            ActivationRollback {
-                connection_path: &path,
-                previous_connection: &previous_connection,
-                config: &destination,
-                previous_config: previous_config.as_deref(),
-                attempted_config: &desired_config,
-                marker: &marker,
-                previous_marker: previous_marker.as_deref(),
-                pointer: &pointer,
-                previous_pointer: previous_pointer.as_deref(),
-            },
-        ));
-    }
-    if let Err(error) = store::atomic_write(&marker, &activation_bytes) {
-        return Err(rollback_or_context(
-            error,
-            ActivationRollback {
-                connection_path: &path,
-                previous_connection: &previous_connection,
-                config: &destination,
-                previous_config: previous_config.as_deref(),
-                attempted_config: &desired_config,
-                marker: &marker,
-                previous_marker: previous_marker.as_deref(),
-                pointer: &pointer,
-                previous_pointer: previous_pointer.as_deref(),
-            },
-        ));
-    }
-    if let Err(error) = write_config(&destination, &desired_config) {
-        return Err(rollback_or_context(
-            error,
-            ActivationRollback {
-                connection_path: &path,
-                previous_connection: &previous_connection,
-                config: &destination,
-                previous_config: previous_config.as_deref(),
-                attempted_config: &desired_config,
-                marker: &marker,
-                previous_marker: previous_marker.as_deref(),
-                pointer: &pointer,
-                previous_pointer: previous_pointer.as_deref(),
-            },
-        ));
-    }
-    if let Err(error) = write_pointer_with_rollback(
+    let rollback = ActivationRollback {
+        connection_path: &path,
+        previous_connection: &previous_connection,
+        config: &destination,
+        previous_config: previous_config.as_deref(),
+        attempted_config: &desired_config,
+        marker: &marker,
+        previous_marker: previous_marker.as_deref(),
+        pointer: &pointer,
+        previous_pointer: previous_pointer.as_deref(),
+    };
+    save_connection(&path, &connection).map_err(|error| rollback_or_context(error, rollback))?;
+    store::atomic_write(&marker, &activation_bytes)
+        .map_err(|error| rollback_or_context(error, rollback))?;
+    write_config(&destination, &desired_config)
+        .map_err(|error| rollback_or_context(error, rollback))?;
+    write_pointer_with_rollback(
         &path,
         &connection,
         &pointer,
@@ -1766,22 +1223,8 @@ pub fn activate(
             PointerCause::UseAuto
         },
         store::atomic_write,
-    ) {
-        return Err(rollback_or_context(
-            error,
-            ActivationRollback {
-                connection_path: &path,
-                previous_connection: &previous_connection,
-                config: &destination,
-                previous_config: previous_config.as_deref(),
-                attempted_config: &desired_config,
-                marker: &marker,
-                previous_marker: previous_marker.as_deref(),
-                pointer: &pointer,
-                previous_pointer: previous_pointer.as_deref(),
-            },
-        ));
-    }
+    )
+    .map_err(|error| rollback_or_context(error, rollback))?;
     selection.commit(
         &connection.server,
         || connection.device_token_file.read_for(&connection.server),
@@ -1962,7 +1405,7 @@ pub(super) fn remove_managed_connection(
     }
     Ok(())
 }
-pub fn active_alias() -> Result<Option<String>> {
+pub(crate) fn active_alias() -> Result<Option<String>> {
     let home = codex_home()?;
     let doc = document(&home)?;
     if doc.get("model_provider").and_then(Item::as_str) != Some(PROVIDER) {
@@ -1992,7 +1435,7 @@ pub fn active_alias() -> Result<Option<String>> {
 
 /// Session repair has explicit actions, so a dry run can never imply a write.
 #[derive(Clone, Copy, clap::Subcommand)]
-pub enum SessionProviderAction {
+pub(crate) enum SessionProviderAction {
     /// List old sessions and open-file skips without changing rollouts or backups.
     DryRun,
     /// Rewrite old providers after saving private original metadata lines.
@@ -2001,7 +1444,7 @@ pub enum SessionProviderAction {
     Restore,
 }
 
-pub fn session_provider(action: SessionProviderAction) -> Result<()> {
+pub(crate) fn session_provider(action: SessionProviderAction) -> Result<()> {
     let paths = config::default_paths()?;
     let _mode = vault::mode_lock(
         &paths.codexctl_dir().join("central"),
@@ -2090,7 +1533,7 @@ pub(crate) fn statusline_selection(
 
 #[cfg(test)]
 mod tests {
-    use super::super::server::TokenResponse;
+    use super::super::owner::TokenResponse;
     use super::{
         ACTIVE_HISTORY, ACTIVE_HISTORY_LIMIT, ACTIVE_HISTORY_ROTATED, ActivationRollback,
         ActiveHistoryEntry, BILLING_SWITCH_NOTICE, Connection, PointerCause, append_active_history,

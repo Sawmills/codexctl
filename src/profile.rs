@@ -255,13 +255,6 @@ fn identity_of_auth_file(auth_json: &Path) -> api::TokenIdentity {
     identity
 }
 
-/// The workspace `alias` already holds, when that is positively a *different*
-/// account than `incoming_account`.
-///
-/// `None` means saving is safe, or there is not enough evidence to refuse: a
-/// missing identifier on either side is not proof of a conflict. Both `save`
-/// and `login` gate on this, because either one can replace the credentials of
-/// a profile that belongs to another account on the same login.
 /// Which login a saved profile holds, by the same precedence as its workspace.
 ///
 /// Like [`workspace_of_profile`], this reads the stored files directly: a
@@ -271,7 +264,7 @@ fn identity_of_auth_file(auth_json: &Path) -> api::TokenIdentity {
 ///
 /// A workspace is not an owner: several people hold seats in one team
 /// workspace, so the login is what separates their credentials.
-pub fn logins_of_profile(paths: &Paths, alias: &str) -> api::Logins {
+fn logins_of_profile(paths: &Paths, alias: &str) -> api::Logins {
     let Ok(dir) = store::profile_dir(paths, alias) else {
         return api::Logins::default();
     };
@@ -287,11 +280,6 @@ pub fn logins_of_profile(paths: &Paths, alias: &str) -> api::Logins {
         .as_deref()
         .map(api::recorded_logins)
         .unwrap_or_default()
-}
-
-/// The single identifier for this profile's login, for display and metadata.
-pub fn user_of_profile(paths: &Paths, alias: &str) -> Option<String> {
-    logins_of_profile(paths, alias).canonical()
 }
 
 /// Which workspace a saved profile holds.
@@ -398,12 +386,18 @@ pub enum ExistingSeat {
     Ambiguous(Vec<String>),
 }
 
-/// Which saved profile, if any, already holds exactly this account.
-///
-/// The alias is the store key, not the account, so a seat saved under some
-/// alias should be refreshed rather than duplicated when the operator gives it
-/// a different label. A store that cannot be scanned is an error rather than an
-/// answer, because "no match" and "could not look" are not the same thing.
+impl ExistingSeat {
+    /// Standard refusal message when an account or credential is already saved
+    /// under several aliases. Keeps the duplicate-remediation policy in one owner.
+    pub fn ambiguous_error(aliases: &[String], subject: &str, remedy_verb: &str) -> anyhow::Error {
+        anyhow::anyhow!(
+            "this {subject} is already saved under more than one alias ({}). \
+             Remove the duplicates, or {remedy_verb} one of them directly.",
+            aliases.join(", ")
+        )
+    }
+}
+
 /// Whether another holder of the live access token declares a workspace the
 /// live file does not.
 ///
@@ -569,6 +563,12 @@ fn exact_token_holder(target_workspace: Option<&str>, holders: &[AliasWorkspace]
     named(permitted).unwrap_or(ExistingSeat::None)
 }
 
+/// Which saved profile, if any, already holds exactly this account.
+///
+/// The alias is the store key, not the account, so a seat saved under some
+/// alias should be refreshed rather than duplicated when the operator gives it
+/// a different label. A store that cannot be scanned is an error rather than an
+/// answer, because "no match" and "could not look" are not the same thing.
 pub fn existing_seat(
     paths: &Paths,
     workspace: Option<&str>,
@@ -636,6 +636,12 @@ impl AccountConflict {
     }
 }
 
+/// The workspace or login `alias` already holds when it conflicts with, or
+/// cannot be shown to match, the incoming account.
+///
+/// `None` means saving is safe. Both `save` and `login` gate on this, because
+/// either one can replace the credentials of a profile that belongs to another
+/// account on the same login.
 pub fn conflicting_workspace(
     paths: &Paths,
     alias: &str,
@@ -729,7 +735,6 @@ pub fn conflicting_workspace(
     Some(AccountConflict::Unprovable(described))
 }
 
-/// Short workspace id for an error message; the full uuid is noise.
 /// Name a stored claim as what it actually is.
 ///
 /// A conflict may be proven by either half of the identity, so the value handed
@@ -743,6 +748,7 @@ pub fn describe_claim(claim: &str) -> String {
     }
 }
 
+/// Short workspace id for an error message; the full uuid is noise.
 pub fn short_workspace(account_id: &str) -> String {
     match account_id.char_indices().nth(8) {
         Some((index, _)) => format!("{}…", &account_id[..index]),
@@ -750,9 +756,9 @@ pub fn short_workspace(account_id: &str) -> String {
     }
 }
 
-/// Set or clear a profile's display label. `None`, or text that is blank once
-/// trimmed, clears it.
-pub fn set_label_from(paths: &Paths, alias: &str, label: Option<&str>) -> Result<()> {
+/// Set or clear a profile's display label, returning the stored label.
+/// `None`, or text that is blank once trimmed, clears it.
+pub fn set_label_from(paths: &Paths, alias: &str, label: Option<&str>) -> Result<Option<String>> {
     let lock = store::lock(paths)?;
     set_label_locked(&lock, paths, alias, label)
 }
@@ -764,7 +770,7 @@ pub fn set_label_locked(
     paths: &Paths,
     alias: &str,
     label: Option<&str>,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let alias = store::validate_alias(alias)?;
     let label = label.map(store::validate_label).transpose()?.flatten();
     let dir = store::profile_dir(paths, alias)?;
@@ -775,7 +781,8 @@ pub fn set_label_locked(
     meta.alias = alias.to_string();
     meta.label = label.map(str::to_string);
     let meta_json = serde_json::to_vec_pretty(&meta)?;
-    store::atomic_write(&meta_path, &meta_json)
+    store::atomic_write(&meta_path, &meta_json)?;
+    Ok(meta.label)
 }
 
 pub fn delete_profile_from(paths: &Paths, alias: &str) -> Result<()> {
@@ -792,6 +799,22 @@ pub fn delete_profile_from(paths: &Paths, alias: &str) -> Result<()> {
         anyhow::bail!("profile '{}' not found{hint}", alias);
     }
     std::fs::remove_dir_all(&dir).with_context(|| format!("failed to remove {}", dir.display()))?;
+    // Clear the active marker under the same store lock so deleting the active
+    // profile never leaves a dangling pointer or races with a concurrent switch.
+    if get_active_from(paths)?.as_deref() == Some(alias) {
+        match std::fs::remove_file(paths.active_file()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to clear active marker {}",
+                        paths.active_file().display()
+                    )
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -995,69 +1018,19 @@ fn record_workspace(paths: &Paths, alias: &str, workspace: &str) -> Result<()> {
     store::atomic_write(&meta_path, &json)
 }
 
-/// Which saved profile an auth file belongs to, given the alias the caller
-/// already knows.
+/// Choose the unique owner among profiles holding one access token, or `None`
+/// when ownership is absent or ambiguous.
 ///
-/// Evidence outranks the hint, but only evidence that discriminates. The named
-/// alias wins first when it holds this exact token, because a store-wide scan
-/// cannot tell two aliases saved from one login apart and would answer by
-/// directory order. Failing that, an exact match elsewhere names its owner
-/// outright. The hint then breaks the tie token inspection cannot: one seat
-/// saved under two aliases matches both by subject. Recovery inside a pinned
-/// lane can rotate the file to a different account, so a file that matches
-/// nothing still falls back to a store-wide search.
-/// The profile holding this exact access token, if any.
-/// Choose the owner among profiles holding one access token.
-///
-/// A profile declaring the same workspace is a stronger match than one
-/// declaring none, so directory order must not decide between them — the
-/// weaker match would take the credentials and leave the real owner stale.
-/// Equally strong matches are genuinely ambiguous and get no answer.
+/// Delegates to [`exact_token_holder`] so exact-token weighing has a single
+/// owner across save/login seat detection and token capture.
 fn strongest_exact_match(
     target_workspace: Option<&str>,
     candidates: &[AliasWorkspace],
 ) -> Option<String> {
-    if let [only] = candidates {
-        // An identical access token is the same credential, so a lone holder of
-        // it owns the file. Only a workspace both sides declare *differently*
-        // disqualifies it — a claim on one side alone is what lets a profile
-        // record its own workspace, or receive its own refresh rotation.
-        let mismatch = matches!(
-            (target_workspace, only.1.as_deref()),
-            (Some(target), Some(stored)) if target != stored
-        );
-        return (!mismatch).then(|| only.0.clone());
+    match exact_token_holder(target_workspace, candidates) {
+        ExistingSeat::One(alias) => Some(alias),
+        ExistingSeat::None | ExistingSeat::Ambiguous(_) => None,
     }
-    let declared: Vec<&(String, Option<String>)> = candidates
-        .iter()
-        .filter(|(_, workspace)| {
-            target_workspace.is_some() && workspace.as_deref() == target_workspace
-        })
-        .collect();
-    if let [only] = declared.as_slice() {
-        return Some(only.0.clone());
-    }
-    if !declared.is_empty() {
-        return None;
-    }
-    // Nothing declares the target's workspace, but if something declares
-    // another one then this token demonstrably spans workspaces. A claimless
-    // sibling has no better claim to it than the contradicting one, so the
-    // answer is ambiguity rather than the lenient match.
-    let contradicted = candidates
-        .iter()
-        .any(|(_, workspace)| workspace_contradicts(target_workspace, workspace.as_deref()));
-    if contradicted {
-        return None;
-    }
-    let permitted: Vec<&(String, Option<String>)> = candidates
-        .iter()
-        .filter(|(_, workspace)| workspace_permits(target_workspace, workspace.as_deref()))
-        .collect();
-    if let [only] = permitted.as_slice() {
-        return Some(only.0.clone());
-    }
-    None
 }
 
 /// Whether a profile's *metadata* proves it is not the owner of this file.
@@ -1193,6 +1166,17 @@ fn claimless_match_is_ambiguous(paths: &Paths, auth_json: &Path, hinted: &Profil
         })
 }
 
+/// Which saved profile an auth file belongs to, given the alias the caller
+/// already knows.
+///
+/// Evidence outranks the hint, but only evidence that discriminates. The named
+/// alias wins first when it holds this exact token, because a store-wide scan
+/// cannot tell two aliases saved from one login apart and would answer by
+/// directory order. Failing that, an exact match elsewhere names its owner
+/// outright. The hint then breaks the tie token inspection cannot: one seat
+/// saved under two aliases matches both by subject. Recovery inside a pinned
+/// lane can rotate the file to a different account, so a file that matches
+/// nothing still falls back to a store-wide search.
 pub fn alias_for_auth_json_with_hint(
     paths: &Paths,
     auth_json: &Path,
@@ -1356,17 +1340,6 @@ fn auth_belongs_to_profile(paths: &Paths, auth_json: &Path, profile: &Profile) -
     if !api::token_logins(&left.access_token).same(&api::token_logins(&right.access_token)) {
         return false;
     }
-    // The same login is not the same account. Two workspace seats of one human
-    // share a subject, so a declared workspace has to agree as well — otherwise
-    // the live seat's usage renders under the other seat's row.
-    //
-    // `right` is always the saved profile and `left` the file being attributed
-    // to it, which makes the missing-claim cases asymmetric. A candidate that
-    // declares nothing cannot prove it belongs to a profile that declares a
-    // workspace, and treating it as proof is how a second seat's token gets
-    // captured over the first's. The reverse is safe: a profile saved before
-    // workspaces were recorded still owns the rotations of its own login, and
-    // nothing about them contradicts it.
     true
 }
 
@@ -1374,12 +1347,11 @@ pub fn alias_for_auth_json_from(paths: &Paths, auth_json: &Path) -> Result<Optio
     let Ok(target_auth) = api::read_auth_json(auth_json) else {
         return Ok(None);
     };
-    let target_seat = api::token_logins(&target_auth.access_token);
+    let target_login = api::token_logins(&target_auth.access_token);
     let target_account = target_auth.account_id.clone();
     // Enumerated from the store's directories: `list_profiles_from` skips a
     // profile with no `meta.json`, and an interrupted save leaves a real one in
     // that shape whose claim still belongs in this decision.
-    let target_login = api::token_logins(&target_auth.access_token);
     let mut profile_auths = Vec::new();
     for alias in stored_aliases(paths)? {
         let Ok(dir) = store::profile_dir(paths, &alias) else {
@@ -1425,7 +1397,7 @@ pub fn alias_for_auth_json_from(paths: &Paths, auth_json: &Path) -> Result<Optio
     let same_seat: Vec<(String, Option<String>)> = profile_auths
         .into_iter()
         .filter_map(|(alias, profile_auth)| {
-            (target_seat.same(&api::token_logins(&profile_auth.access_token))).then_some({
+            (target_login.same(&api::token_logins(&profile_auth.access_token))).then_some({
                 let workspace = workspace_of_profile(paths, &alias);
                 (alias, workspace)
             })
@@ -1509,7 +1481,7 @@ fn capture_auth_file_profile_tokens(paths: &Paths, codex_auth: &Path, skip_alias
     });
 }
 
-pub fn update_meta_plan_from(paths: &Paths, alias: &str, plan: &str) -> Result<()> {
+fn update_meta_plan_from(paths: &Paths, alias: &str, plan: &str) -> Result<()> {
     let alias = store::validate_alias(alias)?;
     let Some(_lock) = store::try_lock(paths)? else {
         eprintln!("warning: skipped profile metadata update while the store was busy");
@@ -1540,24 +1512,11 @@ pub fn list_profiles() -> Result<Vec<Profile>> {
 pub fn get_profile(alias: &str) -> Result<Profile> {
     get_profile_from(&config::default_paths()?, alias)
 }
-pub fn save_profile(alias: &str, email: Option<&str>, auth_json_src: &Path) -> Result<()> {
-    save_profile_to(&config::default_paths()?, alias, email, auth_json_src)
-}
-pub fn save_profile_and_activate(
-    alias: &str,
-    email: Option<&str>,
-    auth_json_src: &Path,
-) -> Result<()> {
-    save_profile_and_activate_to(&config::default_paths()?, alias, email, auth_json_src)
-}
 pub fn delete_profile(alias: &str) -> Result<()> {
     delete_profile_from(&config::default_paths()?, alias)
 }
 pub fn get_active() -> Result<Option<String>> {
     get_active_from(&config::default_paths()?)
-}
-pub fn set_active(alias: &str) -> Result<()> {
-    set_active_from(&config::default_paths()?, alias)
 }
 pub fn switch_to(alias: &str) -> Result<String> {
     switch_to_from(&config::default_paths()?, alias)

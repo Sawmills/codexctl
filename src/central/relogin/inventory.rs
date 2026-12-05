@@ -30,6 +30,36 @@ impl std::fmt::Display for AdmissionDenied {
 }
 impl std::error::Error for AdmissionDenied {}
 
+#[derive(Debug)]
+pub(in crate::central) enum AdmissionError {
+    Denied(AdmissionDenied),
+    Storage(anyhow::Error),
+}
+impl std::fmt::Display for AdmissionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(denied) => denied.fmt(f),
+            Self::Storage(error) => error.fmt(f),
+        }
+    }
+}
+impl std::error::Error for AdmissionError {}
+impl From<AdmissionDenied> for AdmissionError {
+    fn from(denied: AdmissionDenied) -> Self {
+        Self::Denied(denied)
+    }
+}
+impl From<anyhow::Error> for AdmissionError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Storage(error)
+    }
+}
+impl From<std::io::Error> for AdmissionError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Storage(error.into())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::central) enum ProcessState {
     Stopped,
@@ -54,7 +84,7 @@ impl IdentityInventory {
     pub fn journal_conflicts(&self) -> bool {
         match (&self.saved, &self.journal) {
             (Ok(saved), Ok(Some(auth))) => {
-                super::super::server::validate_owned_identity(&saved.auth, auth).is_err()
+                super::super::owner::validate_owned_identity(&saved.auth, auth).is_err()
             }
             (_, Ok(None)) => false,
             _ => true,
@@ -147,7 +177,7 @@ pub(in crate::central) struct ClearedIdentity<'a> {
     _lock: std::marker::PhantomData<&'a ()>,
 }
 impl ClearedIdentity<'_> {
-    pub(in crate::central) fn validate(&self, refresh: &Owner) -> Result<()> {
+    pub(in crate::central) fn validate(&self, refresh: &RefreshOwner) -> Result<()> {
         if self.state != refresh.state
             || self.home != refresh.home
             || self.company_user != refresh.vault.user
@@ -172,7 +202,7 @@ impl IdentityInventory {
     /// prevents callers from retaining the proof beyond the migration critical section.
     pub(in crate::central) fn clear_for_launch<'a>(
         self,
-        refresh: &Owner,
+        refresh: &RefreshOwner,
         kind: AdmissionKind,
         _lock: &'a tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<ClearedIdentity<'a>> {
@@ -180,7 +210,7 @@ impl IdentityInventory {
     }
     pub(in crate::central) fn clear_for_shared_launch<'a>(
         self,
-        refresh: &Owner,
+        refresh: &RefreshOwner,
         kind: AdmissionKind,
         lock: &'a tokio::sync::MutexGuard<'_, ()>,
         identities: &std::collections::BTreeMap<
@@ -192,7 +222,7 @@ impl IdentityInventory {
     }
     fn clear_for_launch_inner<'a>(
         self,
-        refresh: &Owner,
+        refresh: &RefreshOwner,
         kind: AdmissionKind,
         _lock: &'a tokio::sync::MutexGuard<'_, ()>,
         identities: Option<
@@ -216,7 +246,7 @@ impl IdentityInventory {
             bail!("server account changed after inventory");
         }
         let journal = self.journal?.context("refresh journal is absent")?;
-        super::super::server::validate_owned_identity(&saved.auth, &journal)?;
+        super::super::owner::validate_owned_identity(&saved.auth, &journal)?;
         if let Some(identities) = identities {
             let identity = self
                 .state
@@ -284,7 +314,7 @@ fn admit_candidate(
     auth: &Value,
     kind: AdmissionKind,
     admission: &mut Admission,
-) -> Result<()> {
+) -> std::result::Result<(), AdmissionError> {
     if !overlaps(&candidate.auth, auth) {
         return Ok(());
     }
@@ -294,7 +324,7 @@ fn admit_candidate(
     if kind == AdmissionKind::Migration {
         // A new grant must preserve every known login claim before it
         // can retire a quarantine, even when no server account exists.
-        super::super::server::validate_owned_identity(&candidate.auth, auth)
+        super::super::owner::validate_owned_identity(&candidate.auth, auth)
             .map_err(|_| AdmissionDenied::IdentityConflict)?;
     }
     admission.quarantine_repair = true;
@@ -309,7 +339,7 @@ pub(in crate::central) fn clear_registry(
     selected: &Path,
     auth: &Value,
     kind: AdmissionKind,
-) -> Result<Admission> {
+) -> std::result::Result<Admission, AdmissionError> {
     clear_registry_inner(accounts, key, selected, auth, kind, None)
 }
 pub(in crate::central) fn clear_shared_registry(
@@ -322,7 +352,7 @@ pub(in crate::central) fn clear_shared_registry(
         String,
         crate::central::storage::identity::RetainedIdentity,
     >,
-) -> Result<Admission> {
+) -> std::result::Result<Admission, AdmissionError> {
     clear_registry_inner(accounts, key, selected, auth, kind, Some(identities))
 }
 fn clear_registry_inner(
@@ -334,7 +364,7 @@ fn clear_registry_inner(
     identities: Option<
         &std::collections::BTreeMap<String, crate::central::storage::identity::RetainedIdentity>,
     >,
-) -> Result<Admission> {
+) -> std::result::Result<Admission, AdmissionError> {
     let incoming_identity = identities
         .map(|_| crate::central::storage::identity::RetainedIdentity::from_auth(auth))
         .transpose()?;
@@ -390,7 +420,7 @@ fn clear_registry_inner(
                 {
                     continue;
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         let saved = match inventory.saved {
@@ -405,7 +435,7 @@ fn clear_registry_inner(
                 {
                     continue;
                 }
-                return Err(error);
+                return Err(error.into());
             }
         };
         if conflict {

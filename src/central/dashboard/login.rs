@@ -1,5 +1,5 @@
 //! Browser adapters for the shared login lifecycle; credentials stay in that module.
-use super::{Broker, HttpError, actions, document, enrollment};
+use super::{AccountServer, HttpError, actions, document, enrollment};
 use crate::central::{
     relogin::{
         self,
@@ -58,12 +58,11 @@ pub(super) struct Input {
     label: Option<String>,
 }
 
-pub(super) async fn caller(broker: &Broker, headers: &HeaderMap) -> Result<Caller, HttpError> {
-    if !broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == crate::central::storage::StoreMode::Postgres)
-    {
+pub(super) async fn caller(
+    broker: &AccountServer,
+    headers: &HeaderMap,
+) -> Result<Caller, HttpError> {
+    if broker.shared_store().is_none() {
         return Err(broker.error(StatusCode::NOT_FOUND, "dashboard_login_unavailable"));
     }
     let user = enrollment::browser_user(broker, headers)
@@ -78,7 +77,7 @@ pub(super) async fn caller(broker: &Broker, headers: &HeaderMap) -> Result<Calle
     })
 }
 
-fn require_starts(broker: &Broker) -> Result<(), HttpError> {
+fn require_starts(broker: &AccountServer) -> Result<(), HttpError> {
     if !broker.browser_logins_enabled {
         return Err(broker.error(StatusCode::SERVICE_UNAVAILABLE, "dashboard_login_disabled"));
     }
@@ -86,7 +85,7 @@ fn require_starts(broker: &Broker) -> Result<(), HttpError> {
 }
 
 pub(super) async fn add_page(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
     caller(&broker, &headers).await?;
@@ -99,7 +98,7 @@ pub(super) async fn add_page(
 }
 
 pub(super) async fn add(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     Form(input): Form<Input>,
 ) -> Result<Response, HttpError> {
@@ -121,7 +120,7 @@ pub(super) async fn add(
 }
 
 pub(super) async fn renew_page(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     Query(input): Query<Input>,
 ) -> Result<Response, HttpError> {
@@ -137,7 +136,7 @@ pub(super) async fn renew_page(
 }
 
 pub(super) async fn renew(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     Form(input): Form<Input>,
 ) -> Result<Response, HttpError> {
@@ -156,7 +155,7 @@ pub(super) async fn renew(
 }
 
 pub(super) async fn page(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     Query(input): Query<Input>,
 ) -> Result<Response, HttpError> {
@@ -175,7 +174,7 @@ pub(super) async fn page(
 }
 
 fn render_view(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &HeaderMap,
     op: &shared::BrowserView,
 ) -> Result<Response, HttpError> {
@@ -233,7 +232,7 @@ fn render_view(
 }
 
 pub(super) async fn cancel(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     Form(input): Form<Input>,
 ) -> Result<Response, HttpError> {
@@ -253,7 +252,7 @@ pub(super) async fn cancel(
 }
 
 pub(super) async fn status(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     Form(input): Form<Input>,
 ) -> Result<Response, HttpError> {

@@ -170,7 +170,25 @@ fn enable(
     no_agent: bool,
     allow_codex_version: bool,
 ) -> Result<()> {
-    let mut selection = crate::outcomes::SelectionReceipt::default();
+    let receipt_root = config::default_paths()?.codexctl_dir();
+    crate::outcomes::with_selection_receipt(&receipt_root, |selection| {
+        enable_with_receipt(
+            alias,
+            allow_billing,
+            no_agent,
+            allow_codex_version,
+            selection,
+        )
+    })
+}
+
+fn enable_with_receipt(
+    alias: &str,
+    allow_billing: bool,
+    no_agent: bool,
+    allow_codex_version: bool,
+    selection: &mut crate::outcomes::SelectionReceipt,
+) -> Result<()> {
     if std::env::var_os("CODEX_HOME").is_some() {
         bail!("app-auth writes ~/.codex for the desktop app; unset CODEX_HOME");
     }

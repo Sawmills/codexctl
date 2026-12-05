@@ -1,7 +1,7 @@
 //! Company-user browser overview and guarded actions. Saved credentials never enter responses.
 use super::{
     enrollment,
-    managed::{self, Broker, HttpError},
+    managed::{self, AccountServer, HttpError},
     relogin, vault,
 };
 use axum::{
@@ -22,7 +22,7 @@ use render::{Account, Identity, Machine, Resets, Snapshot, Window};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
-async fn page(State(broker): State<Broker>, headers: HeaderMap) -> Response {
+async fn page(State(broker): State<AccountServer>, headers: HeaderMap) -> Response {
     let response = match snapshot(&broker, &headers, Instant::elapsed).await {
         Ok(snapshot) => match actions::render(&broker, &headers, &snapshot) {
             Ok(html) => document(&html),
@@ -52,7 +52,7 @@ fn error_page(error: HttpError) -> Response {
 }
 
 async fn data(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     elapsed: fn(&Instant) -> Duration,
 ) -> Result<Response, HttpError> {
@@ -75,7 +75,7 @@ async fn data(
         .into_response())
 }
 async fn snapshot(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &HeaderMap,
     elapsed: fn(&Instant) -> Duration,
 ) -> Result<Snapshot, HttpError> {
@@ -99,11 +99,7 @@ async fn snapshot(
     for account in &mut accounts {
         account.advance_usage_age(elapsed(&sampled_at));
     }
-    let devices = if let Some(central) = broker
-        .central
-        .as_ref()
-        .filter(|s| s.mode() == super::storage::StoreMode::Postgres)
-    {
+    let devices = if let Some(central) = broker.shared_store() {
         central.browser_devices("sawmills", &user).await
     } else {
         vault::devices(&broker.state)
@@ -152,7 +148,7 @@ impl Account {
 }
 
 async fn account_snapshot(
-    broker: &Broker,
+    broker: &AccountServer,
     user: &str,
     account: managed::Account,
 ) -> Result<Account, HttpError> {
@@ -253,7 +249,7 @@ fn window(used: Option<f64>, seconds: Option<u64>, reset: Option<i64>) -> Window
     }
 }
 
-pub(super) fn routes(public_url: &str) -> Router<Broker> {
+pub(super) fn routes(public_url: &str) -> Router<AccountServer> {
     routes_with_elapsed(public_url, Instant::elapsed)
 }
 
@@ -261,11 +257,14 @@ pub(super) fn routes(public_url: &str) -> Router<Broker> {
 pub(super) fn testing_routes(
     public_url: &str,
     elapsed: fn(&Instant) -> Duration,
-) -> Router<Broker> {
+) -> Router<AccountServer> {
     routes_with_elapsed(public_url, elapsed)
 }
 
-fn routes_with_elapsed(public_url: &str, elapsed: fn(&Instant) -> Duration) -> Router<Broker> {
+fn routes_with_elapsed(
+    public_url: &str,
+    elapsed: fn(&Instant) -> Duration,
+) -> Router<AccountServer> {
     // This is operator configuration validated at startup, never a request header.
     // Quote for the shell, then escape for the HTML text node.
     let server = format!(
@@ -363,16 +362,12 @@ fn routes_with_elapsed(public_url: &str, elapsed: fn(&Instant) -> Duration) -> R
 }
 
 async fn landing(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     content: String,
 ) -> Result<Response, HttpError> {
     // Session lookup is optional on the public page. Only an enabled identity redirects.
-    let sessions_usable = broker.browser_sessions_available
-        && broker
-            .central
-            .as_ref()
-            .is_none_or(|s| s.mode() != super::storage::StoreMode::Dual);
+    let sessions_usable = broker.browser_sessions_available;
     if sessions_usable
         && matches!(
             enrollment::browser_user(&broker, &headers).await,

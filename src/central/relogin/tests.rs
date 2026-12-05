@@ -358,7 +358,7 @@ fn promoted_verifier_without_exit_proof_fences_only_its_account() {
 }
 
 #[tokio::test]
-async fn hq6_queued_inventory_never_observes_a_transient_spawning_child() {
+async fn queued_inventory_never_observes_a_transient_spawning_child() {
     let (_root, state, _key, mut record) = fixture();
     let home = directory(&state, &record.id).unwrap().join("home");
     let imports = Mutex::new(());

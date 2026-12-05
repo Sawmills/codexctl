@@ -486,7 +486,7 @@ pub(crate) struct Report {
     pub account_capacity: Evidence,
 }
 
-pub(super) fn policy(broker: &super::managed::Broker, user: &str) -> CapacityRecovery {
+pub(super) fn policy(broker: &super::managed::AccountServer, user: &str) -> CapacityRecovery {
     CapacityRecovery::new(
         broker
             .central
@@ -497,7 +497,7 @@ pub(super) fn policy(broker: &super::managed::Broker, user: &str) -> CapacityRec
 }
 
 async fn subject_for(
-    broker: &super::managed::Broker,
+    broker: &super::managed::AccountServer,
     device: &super::vault::Device,
     alias: &str,
 ) -> Result<super::loans::CredentialSubject, super::managed::HttpError> {
@@ -527,7 +527,7 @@ async fn subject_for(
 }
 
 pub(super) async fn accept(
-    broker: &super::managed::Broker,
+    broker: &super::managed::AccountServer,
     device: &super::vault::Device,
     report: Report,
 ) -> Result<(), super::managed::HttpError> {
@@ -552,7 +552,7 @@ pub(super) async fn accept(
 }
 
 pub(super) async fn plan_http(
-    axum::extract::State(broker): axum::extract::State<super::managed::Broker>,
+    axum::extract::State(broker): axum::extract::State<super::managed::AccountServer>,
     headers: axum::http::HeaderMap,
     axum::Json(request): axum::Json<PlanRequest>,
 ) -> Result<axum::Json<Plan>, super::managed::HttpError> {

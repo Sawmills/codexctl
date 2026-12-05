@@ -46,9 +46,9 @@ enum Commands {
         #[arg(long, conflicts_with = "enable")]
         disable: bool,
     },
-    /// Restore the Codex provider that was selected before remote use.
+    /// Restore the Codex provider that was selected before account-server use.
     Disconnect,
-    /// Register a remote account alias for ordinary codexctl use.
+    /// Register a server account alias for ordinary codexctl use.
     Connect {
         #[arg(long)]
         alias: String,
@@ -57,7 +57,7 @@ enum Commands {
         #[arg(long)]
         token_file: PathBuf,
     },
-    /// Import credentials into a new encrypted server vault. Transfer refresh ownership first.
+    /// Migrate credentials into a new encrypted account-server vault. Stop existing refresh owners first.
     Init {
         #[arg(long)]
         state: PathBuf,
@@ -87,7 +87,7 @@ enum Commands {
         #[arg(long)]
         token_file: PathBuf,
     },
-    /// Revoke future broker access. Already-issued access tokens remain valid until expiry.
+    /// Revoke future account-server access. Already-issued access tokens remain valid until expiry.
     Revoke {
         #[arg(long)]
         state: PathBuf,
@@ -211,17 +211,9 @@ async fn main() {
 }
 
 async fn execute(cli: Cli) -> anyhow::Result<()> {
-    if !matches!(
-        &cli.command,
-        Commands::Migrate { .. } | Commands::Backfill { .. }
-    ) && matches!(
-        central::storage::StoreMode::from_env()?,
-        central::storage::StoreMode::Dual
-    ) {
-        anyhow::bail!(
-            "dual runtime is migration-only; administration and serving support file or postgres mode"
-        );
-    }
+    // Reject retired/invalid storage modes before touching local state.
+    let store_mode = central::storage::StoreMode::from_env()?;
+    let postgres_mode = store_mode == central::storage::StoreMode::Postgres;
     match cli.command {
         Commands::ServiceAccount {
             command:
@@ -248,10 +240,6 @@ async fn execute(cli: Cli) -> anyhow::Result<()> {
             enable,
             disable,
         } => {
-            let postgres_mode = matches!(
-                central::storage::StoreMode::from_env()?,
-                central::storage::StoreMode::Postgres
-            );
             let central_key = if postgres_mode {
                 Some(key_file.as_deref().ok_or_else(|| {
                     anyhow::anyhow!("--key-file is required for users in postgres mode")
@@ -302,10 +290,7 @@ async fn execute(cli: Cli) -> anyhow::Result<()> {
             user,
             token_file,
         } => {
-            if matches!(
-                central::storage::StoreMode::from_env()?,
-                central::storage::StoreMode::Postgres
-            ) {
+            if postgres_mode {
                 let key_file = key_file.ok_or_else(|| {
                     anyhow::anyhow!("--key-file is required for register in postgres mode")
                 })?;
@@ -321,10 +306,7 @@ async fn execute(cli: Cli) -> anyhow::Result<()> {
             tenant,
             device,
         } => {
-            if matches!(
-                central::storage::StoreMode::from_env()?,
-                central::storage::StoreMode::Postgres
-            ) {
+            if postgres_mode {
                 let key_file = key_file.ok_or_else(|| {
                     anyhow::anyhow!("--key-file is required for revoke in postgres mode")
                 })?;
@@ -347,7 +329,7 @@ async fn execute(cli: Cli) -> anyhow::Result<()> {
             confirm_legacy_owners_settled,
         } => {
             let store = central::storage::CentralStore::from_env(&state, &key_file).await?;
-            if confirm_legacy_owners_settled && store.mode() == central::storage::StoreMode::File {
+            if confirm_legacy_owners_settled && !store.is_shared() {
                 anyhow::bail!("legacy lease handoff requires PostgreSQL");
             }
             store.migrate().await?;
@@ -388,18 +370,18 @@ async fn execute(cli: Cli) -> anyhow::Result<()> {
             metrics_token_file,
         } => {
             if state.join("users.json").exists() {
-                central::managed::serve(
-                    &state,
-                    &key_file,
-                    listen,
-                    &codex_bin,
+                central::managed::serve(central::managed::ServeConfig {
+                    state: &state,
+                    key: &key_file,
+                    address: listen,
+                    binary: &codex_bin,
                     read_only,
-                    public_url
+                    public_url: public_url
                         .as_deref()
                         .ok_or_else(|| anyhow::anyhow!("managed server requires --public-url"))?,
-                    sso_config.as_deref(),
-                    metrics_token_file.as_deref(),
-                )
+                    sso_config: sso_config.as_deref(),
+                    metrics_token_file: metrics_token_file.as_deref(),
+                })
                 .await?;
             } else {
                 if public_url.is_some() || sso_config.is_some() || metrics_token_file.is_some() {

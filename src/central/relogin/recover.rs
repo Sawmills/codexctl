@@ -9,7 +9,7 @@ pub(in crate::central) fn promote(
     if saved.user != record.user || saved.alias != record.alias {
         bail!("re-login ownership changed");
     }
-    let identity = Owner {
+    let identity = RefreshOwner {
         vault: saved,
         rpc: None,
         home: state.join("runtime"),
@@ -60,7 +60,7 @@ pub(in crate::central) fn needs_verification(state: &Path) -> Result<bool> {
     Ok(current(state)?.is_some_and(|r| matches!(r.phase, Phase::Promoted | Phase::Retiring)))
 }
 pub(in crate::central) async fn verify_replacement(
-    owner: &mut Owner,
+    owner: &mut RefreshOwner,
     binary: &Path,
     lock: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<()> {
@@ -80,7 +80,7 @@ pub(in crate::central) async fn verify_replacement(
     Ok(())
 }
 async fn verify_inner(
-    owner: &mut Owner,
+    owner: &mut RefreshOwner,
     binary: &Path,
     lock: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<()> {
@@ -300,7 +300,7 @@ fn finish_verified(state: &Path, key: &Path, record: &mut Record) -> Result<bool
     }
     let verified = saved.auth.clone();
     saved.auth = grant;
-    let baseline = Owner {
+    let baseline = RefreshOwner {
         vault: saved,
         rpc: None,
         home: state.join("runtime"),
@@ -344,15 +344,17 @@ pub(super) fn check_claim(
     selected: &Path,
     auth: &Value,
 ) -> Result<()> {
-    inventory::clear_registry(accounts, key, selected, auth, AdmissionKind::Renewal).map(|_| ())
+    inventory::clear_registry(accounts, key, selected, auth, AdmissionKind::Renewal)
+        .map(|_| ())
+        .map_err(anyhow::Error::from)
 }
 
 fn rejected(saved: &Vault) -> bool {
-    // Owner::snapshot only records this proof for the unchanged, validated
+    // RefreshOwner::snapshot only records this proof for the unchanged, validated
     // verification input. That input can be a rotation of the original candidate.
     !saved.verified && saved.import_rejected
 }
-pub(super) async fn finish_rejection(owner: &mut Owner) -> Result<bool> {
+pub(super) async fn finish_rejection(owner: &mut RefreshOwner) -> Result<bool> {
     let mut record = current(&owner.state)?.context("missing operation")?;
     if !record.phase.commit_started() || !rejected(&owner.vault) {
         return Ok(false);

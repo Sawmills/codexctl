@@ -1,4 +1,4 @@
-//! Experimental single-account credential broker and local App Server client.
+//! Account server, refresh owners, native machine provider, and shared HA storage.
 mod activity;
 pub mod capacity;
 mod catalog;
@@ -11,11 +11,13 @@ mod launcher_test_support;
 pub mod loans;
 pub mod managed;
 pub mod native;
+mod owner;
 mod owner_refresh;
 #[cfg(target_os = "linux")]
 mod polling;
 mod process;
 mod refresh_control;
+mod relay_ingest;
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use polling::supervise_login;

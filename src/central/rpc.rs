@@ -8,33 +8,44 @@ use tokio::{
     time::timeout,
 };
 
+/// Typed error returned by `Rpc::owner_read` and internal app-server RPC calls.
 #[derive(Debug)]
-pub(super) struct RoutingPolicyError;
+pub(super) enum OwnerReadError {
+    RoutingPolicy,
+    AppServer,
+    RetryableUsageRead,
+    Other(anyhow::Error),
+}
 
-impl std::fmt::Display for RoutingPolicyError {
+impl std::fmt::Display for OwnerReadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("native workspace routing is unsupported")
+        match self {
+            Self::RoutingPolicy => f.write_str("native workspace routing is unsupported"),
+            Self::AppServer => f.write_str("app-server rejected request"),
+            Self::RetryableUsageRead => {
+                f.write_str("app-server usage read rejected with an explicit retry marker")
+            }
+            Self::Other(error) => error.fmt(f),
+        }
     }
 }
-impl std::error::Error for RoutingPolicyError {}
 
-#[derive(Debug)]
-struct AppServerError;
-impl std::fmt::Display for AppServerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("app-server rejected request")
+impl std::error::Error for OwnerReadError {}
+
+impl OwnerReadError {
+    pub(super) fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Other(error) => error,
+            other => anyhow::Error::new(other),
+        }
     }
 }
-impl std::error::Error for AppServerError {}
 
-#[derive(Debug)]
-pub(super) struct RetryableUsageRead;
-impl std::fmt::Display for RetryableUsageRead {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("app-server usage read rejected with an explicit retry marker")
+impl From<anyhow::Error> for OwnerReadError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(error)
     }
 }
-impl std::error::Error for RetryableUsageRead {}
 
 pub(super) trait RequestHandler {
     fn keep_notifications(&self) -> bool {
@@ -186,12 +197,12 @@ impl Rpc {
     /// provider rejection takes precedence over any transport or retry marker.
     pub(super) fn classify_owner_read_failure(
         &mut self,
-        error: &anyhow::Error,
+        error: &OwnerReadError,
         provider_rejected: bool,
     ) {
         if provider_rejected {
             self.rejected_login = true;
-        } else if error.is::<AppServerError>() {
+        } else if matches!(error, OwnerReadError::AppServer) {
             // A completed native error leaves the protocol synchronized,
             // even when the caller has exhausted its retry budget.
             self.retryable_failure = true;
@@ -393,7 +404,7 @@ impl Rpc {
                 == Some("chatgpt")
             && response
                 .get("result")
-                .and_then(super::server::supported_native_routing)
+                .and_then(super::owner::supported_native_routing)
                 .is_some()
         {
             self.verified_login = true;
@@ -580,8 +591,8 @@ impl Rpc {
         method: &str,
         params: Value,
         deadline: Duration,
-    ) -> Result<Value> {
-        self.call_handled(method, params, &mut RejectRequests, deadline)
+    ) -> std::result::Result<Value, OwnerReadError> {
+        self.call_handled_typed(method, params, &mut RejectRequests, deadline)
             .await
     }
 
@@ -592,6 +603,18 @@ impl Rpc {
         handler: &mut impl RequestHandler,
         deadline: Duration,
     ) -> Result<Value> {
+        self.call_handled_typed(method, params, handler, deadline)
+            .await
+            .map_err(OwnerReadError::into_anyhow)
+    }
+
+    async fn call_handled_typed(
+        &mut self,
+        method: &str,
+        params: Value,
+        handler: &mut impl RequestHandler,
+        deadline: Duration,
+    ) -> std::result::Result<Value, OwnerReadError> {
         // Permanent rejection belongs to this child and grant, even if its
         // stderr arrives after the preceding RPC reply or during retry backoff.
         // Keep it for the owner to log and count instead of discarding evidence.
@@ -599,11 +622,14 @@ impl Rpc {
             self.rejected_login = true;
         }
         if self.rejected_login {
-            bail!("app-server login rejected by provider");
+            return Err(anyhow::anyhow!("app-server login rejected by provider").into());
         }
         self.failure_diagnostics = FailureDiagnostics::default();
         if !self.healthy {
-            bail!("app-server connection is unavailable after a protocol failure");
+            return Err(anyhow::anyhow!(
+                "app-server connection is unavailable after a protocol failure"
+            )
+            .into());
         }
         self.next_id += 1;
         let id = self.next_id;
@@ -644,28 +670,29 @@ impl Rpc {
                                 )
                             )
                         {
-                            return Err(RoutingPolicyError.into());
+                            return Err(OwnerReadError::RoutingPolicy);
                         }
                         if method == "account/rateLimits/read"
                             && response.pointer("/error/code").and_then(Value::as_i64)
                                 == Some(-32000)
                             && response.pointer("/error/data/retryable") == Some(&json!(true))
                         {
-                            return Err(RetryableUsageRead.into());
+                            return Err(OwnerReadError::RetryableUsageRead);
                         }
-                        return Err(AppServerError.into());
+                        return Err(OwnerReadError::AppServer);
                     }
                     return response
                         .get("result")
                         .cloned()
-                        .context("app-server response has no result");
+                        .context("app-server response has no result")
+                        .map_err(OwnerReadError::Other);
                 }
                 if response.get("id").is_none() {
                     if !handler.keep_notifications() {
                         continue;
                     }
                     if self.pending.len() >= 1024 {
-                        bail!("too many app-server notifications");
+                        return Err(anyhow::anyhow!("too many app-server notifications").into());
                     }
                     self.pending.push_back(response);
                     continue;
@@ -680,7 +707,10 @@ impl Rpc {
         match timeout(deadline, operation).await {
             Ok(result) => {
                 if result.as_ref().is_err_and(|error| {
-                    !error.is::<RoutingPolicyError>() && !error.is::<AppServerError>()
+                    !matches!(
+                        error,
+                        OwnerReadError::RoutingPolicy | OwnerReadError::AppServer
+                    )
                 }) {
                     self.healthy = false;
                     self.retryable_failure = true;
@@ -691,7 +721,7 @@ impl Rpc {
                 self.healthy = false;
                 self.timed_out = true;
                 self.failure_diagnostics.failure_class = FailureClass::Timeout;
-                bail!("app-server request timed out; completion is unknown");
+                Err(anyhow::anyhow!("app-server request timed out; completion is unknown").into())
             }
         }
     }

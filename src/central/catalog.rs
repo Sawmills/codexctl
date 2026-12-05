@@ -1,5 +1,6 @@
 //! Usage observations are independent of refresh ownership and token delivery.
-use super::{managed::Account, server};
+use super::{managed::Account, owner};
+use crate::MutexExt;
 use crate::api;
 use anyhow::Result;
 use std::{
@@ -68,7 +69,7 @@ impl Reader {
 
     #[cfg(test)]
     pub(super) async fn age(&self, elapsed: Duration) {
-        let entries: Vec<_> = self.entries.lock().unwrap().values().cloned().collect();
+        let entries: Vec<_> = self.entries.lock_unpoisoned().values().cloned().collect();
         for entry in entries {
             let mut entry = entry.lock().await;
             if let Some((_, at)) = &mut entry.sample {
@@ -81,12 +82,7 @@ impl Reader {
     }
 
     pub(super) async fn reset_counts(&self, key: &str) -> (Option<i64>, Option<i64>) {
-        let entry = self
-            .entries
-            .lock()
-            .expect("usage cache lock")
-            .get(key)
-            .cloned();
+        let entry = self.entries.lock_unpoisoned().get(key).cloned();
         let Some(entry) = entry else {
             return (None, None);
         };
@@ -116,7 +112,7 @@ impl Reader {
                 }) {
                     "timeout"
                 } else if error.is::<crate::api::AuthExpired>()
-                    || error.to_string().contains("API returned")
+                    || error.is::<crate::api::ApiStatusError>()
                 {
                     "http_status"
                 } else {
@@ -136,8 +132,7 @@ impl Reader {
     ) -> Option<&'static str> {
         let entry = self
             .entries
-            .lock()
-            .expect("usage cache lock")
+            .lock_unpoisoned()
             .entry(key.into())
             .or_default()
             .clone();
@@ -259,7 +254,7 @@ impl Reader {
                 let mut snapshot = crate::statusline::Usage::from_usage(usage);
                 snapshot.age_seconds = summary.usage_age_seconds.unwrap_or_default();
                 summary.statusline_usage = Some(snapshot);
-                summary.billing_class = server::usage_billing_class(usage);
+                summary.billing_class = owner::usage_billing_class(usage);
                 summary.usage_score = limits.map(|r| r.availability_score());
             }
         }

@@ -6,6 +6,7 @@
 //! and a saved grant stays reserved there until admission retires it.
 use super::inventory::Reservation;
 use super::*;
+use crate::MutexExt;
 use managed::{Import, account_key, normalize_alias};
 use std::{process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
@@ -35,15 +36,14 @@ fn add_state(broker_state: &Path, user: &str, alias: &str) -> PathBuf {
 fn terminal(phase: &Phase) -> bool {
     matches!(phase, Phase::Completed | Phase::Failed | Phase::Canceled)
 }
-fn live(broker: &Broker, state: &Path, id: &str) -> bool {
+fn live(broker: &AccountServer, state: &Path, id: &str) -> bool {
     broker
         .relogins
-        .lock()
-        .expect("re-login lock")
+        .lock_unpoisoned()
         .contains_key(&job_key(state, id))
 }
 /// A saved grant whose child has exited and whose admission is not running.
-fn resumable(broker: &Broker, state: &Path, record: &Record) -> bool {
+fn resumable(broker: &AccountServer, state: &Path, record: &Record) -> bool {
     !terminal(&record.phase)
         && record.landed.is_none()
         && !live(broker, state, &record.id)
@@ -72,7 +72,7 @@ fn discard(state: &Path, record: &mut Record, phase: Phase, error: &str) -> Resu
 
 /// A revoked or unknown device can never resume, cancel, or delete its record.
 /// An unreadable registry counts as active, so the record stays protected.
-fn device_active(broker: &Broker, id: &str) -> bool {
+fn device_active(broker: &AccountServer, id: &str) -> bool {
     vault::devices(&broker.state).map_or(true, |devices| {
         devices
             .iter()
@@ -83,7 +83,7 @@ fn device_active(broker: &Broker, id: &str) -> bool {
 /// Startup fences every owner a saved grant overlaps. Once the grant is gone,
 /// relaunch each verified owner it fenced through the restore clearance; any
 /// other evidence keeps that owner fenced.
-async fn release(broker: &Broker, guard: &tokio::sync::MutexGuard<'_, ()>, grant: &Value) {
+async fn release(broker: &AccountServer, guard: &tokio::sync::MutexGuard<'_, ()>, grant: &Value) {
     if broker.read_only
         || broker.stopping.load(Ordering::Acquire)
         || broker.ownership_unresolved.load(Ordering::Acquire)
@@ -115,9 +115,9 @@ async fn release(broker: &Broker, guard: &tokio::sync::MutexGuard<'_, ()>, grant
     }
 }
 async fn relaunch(
-    broker: &Broker,
+    broker: &AccountServer,
     guard: &tokio::sync::MutexGuard<'_, ()>,
-    owner: &mut Owner,
+    owner: &mut RefreshOwner,
 ) -> Result<()> {
     owner.snapshot()?;
     let proof = identity_inventory(&owner.state, &broker.key, &owner.home).clear_for_launch(
@@ -129,7 +129,11 @@ async fn relaunch(
 }
 
 /// Report a grant that landed on an existing alias with that renewal's phase.
-async fn view(broker: &Broker, state: &Path, mut record: Record) -> Result<Record, HttpError> {
+async fn view(
+    broker: &AccountServer,
+    state: &Path,
+    mut record: Record,
+) -> Result<Record, HttpError> {
     let Some(landed) = record.landed.clone() else {
         return Ok(record);
     };
@@ -160,7 +164,7 @@ async fn view(broker: &Broker, state: &Path, mut record: Record) -> Result<Recor
 }
 
 async fn request_record(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &HeaderMap,
     body: Result<Json<AddRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<(vault::Device, PathBuf, Record), HttpError> {
@@ -186,15 +190,11 @@ async fn request_record(
 }
 
 pub(in crate::central) async fn status(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     body: Result<Json<AddRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
-    if broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == crate::central::storage::StoreMode::Postgres)
-    {
+    if broker.shared_store().is_some() {
         let Json(request) =
             body.map_err(|_| broker.error(StatusCode::BAD_REQUEST, "invalid_request"))?;
         let body = Ok(Json(Request {
@@ -214,15 +214,11 @@ pub(in crate::central) async fn status(
 }
 
 pub(in crate::central) async fn cancel(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     body: Result<Json<AddRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
-    if broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == crate::central::storage::StoreMode::Postgres)
-    {
+    if broker.shared_store().is_some() {
         let Json(request) =
             body.map_err(|_| broker.error(StatusCode::BAD_REQUEST, "invalid_request"))?;
         let body = Ok(Json(Request {
@@ -238,8 +234,7 @@ pub(in crate::central) async fn cancel(
     let (_, state, mut record) = request_record(&broker, &headers, body).await?;
     let flag = broker
         .relogins
-        .lock()
-        .expect("re-login lock")
+        .lock_unpoisoned()
         .get(&job_key(&state, &record.id))
         .cloned();
     if let Some(flag) = flag {
@@ -269,15 +264,11 @@ pub(in crate::central) async fn cancel(
 }
 
 pub(in crate::central) async fn start(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     body: Result<Json<AddRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
-    if broker
-        .central
-        .as_ref()
-        .is_some_and(|s| s.mode() == crate::central::storage::StoreMode::Postgres)
-    {
+    if broker.shared_store().is_some() {
         let Json(request) =
             body.map_err(|_| broker.error(StatusCode::BAD_REQUEST, "invalid_request"))?;
         let label = store::validate_label(request.label.as_deref().unwrap_or(""))
@@ -320,7 +311,7 @@ pub(in crate::central) async fn start(
 }
 
 async fn start_owned(
-    broker: Broker,
+    broker: AccountServer,
     headers: HeaderMap,
     request: AddRequest,
 ) -> Result<Response, HttpError> {
@@ -454,8 +445,7 @@ async fn start_owned(
     let flag = Arc::new(AtomicBool::new(false));
     broker
         .relogins
-        .lock()
-        .expect("re-login lock")
+        .lock_unpoisoned()
         .insert(job_key(&state, &record.id), flag.clone());
     let worker = broker.clone();
     let initial = (state.clone(), record.id.clone());
@@ -479,8 +469,7 @@ async fn start_owned(
         }
         worker
             .relogins
-            .lock()
-            .expect("re-login lock")
+            .lock_unpoisoned()
             .remove(&job_key(&state, &record.id));
     });
     drop(import);
@@ -495,7 +484,7 @@ async fn start_owned(
 
 /// Never log native output or credential data. A saved grant stays reserved
 /// for a retry; anything before the grant fails closed.
-async fn settle_failure(broker: &Broker, state: &Path, record: &Record) {
+async fn settle_failure(broker: &AccountServer, state: &Path, record: &Record) {
     let _import = broker.imports.lock().await;
     match load(state, &record.id) {
         Ok(mut durable) if !terminal(&durable.phase) && durable.landed.is_none() => {
@@ -526,7 +515,7 @@ async fn settle_failure(broker: &Broker, state: &Path, record: &Record) {
 
 /// Restart admission of a saved grant. Call under the imports lock.
 fn resume(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &HeaderMap,
     state: &Path,
     record: &mut Record,
@@ -543,8 +532,7 @@ fn resume(
     let flag = Arc::new(AtomicBool::new(false));
     broker
         .relogins
-        .lock()
-        .expect("re-login lock")
+        .lock_unpoisoned()
         .insert(job_key(state, &record.id), flag);
     let worker = broker.clone();
     let worker_headers = headers.clone();
@@ -560,15 +548,14 @@ fn resume(
         }
         worker
             .relogins
-            .lock()
-            .expect("re-login lock")
+            .lock_unpoisoned()
             .remove(&job_key(&state, &id));
     });
     Ok(())
 }
 
 async fn run(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &HeaderMap,
     state: &Path,
     record: &mut Record,
@@ -695,7 +682,7 @@ async fn run(
 /// Admit a saved grant: land it on the alias that already holds the identity,
 /// or import it as the requested new account.
 async fn admit(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &HeaderMap,
     state: &Path,
     id: &str,
@@ -769,12 +756,12 @@ async fn admit(
 /// Renew the alias that already holds this identity with the new grant,
 /// through the same promote and verification steps as `codexctl login <alias>`.
 async fn land(
-    broker: &Broker,
+    broker: &AccountServer,
     guard: &tokio::sync::MutexGuard<'_, ()>,
     state: &Path,
     record: &mut Record,
     auth: &Value,
-    owner: &Arc<Mutex<Owner>>,
+    owner: &Arc<Mutex<RefreshOwner>>,
 ) -> Result<()> {
     let mut held = owner.lock().await;
     let owner_state = held.state.clone();

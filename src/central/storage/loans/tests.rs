@@ -41,7 +41,7 @@ async fn loan_creation_waits_for_removal_and_refuses_the_committed_tombstone() {
 async fn seed_account(store: &CentralStore, account: &str) {
     let db = match store {
         CentralStore::File(_) => return,
-        CentralStore::Postgres(db) | CentralStore::Dual { postgres: db, .. } => db,
+        CentralStore::Postgres(db) => db,
     };
     // Loan storage needs active account metadata; this fixture never reads auth.
     db.client().await.unwrap().execute("INSERT INTO central_accounts(account_id,user_id,alias,encrypted_vault,revision) VALUES($1,'lender',$1,'\\x00',1) ON CONFLICT DO NOTHING", &[&account]).await.unwrap();
@@ -241,49 +241,16 @@ async fn file_store_keeps_loans_in_the_encrypted_state() {
     assert!(!root.path().join("loans.json").exists());
 }
 
-#[test]
-fn a_delayed_mirror_never_reopens_an_ended_grant() {
-    let root = tempfile::tempdir().unwrap();
-    let key = root.path().join("key");
-    crate::central::vault::create_secret(&key, &[9; 32]).unwrap();
-    let file = FileStore {
-        state: root.path().into(),
-        key,
-    };
-    let active = grant("race", "account", 5_000);
-    let mut ended = active.clone();
-    ended.end(2_000, Some("lender"), EndReason::Revoked);
-    file.mirror_loan(&ended, &AuditEvent::ended(&ended))
-        .unwrap();
-    file.mirror_loan(&active, &AuditEvent::granted(&active))
-        .unwrap();
-    let mirrored = file.read_state().unwrap();
-    assert_eq!(mirrored.loans["race"].end_reason, Some(EndReason::Revoked));
-    let mut kinds: Vec<_> = mirrored.loan_audit.iter().map(|e| e.kind).collect();
-    kinds.sort_by_key(|kind| *kind as u8);
-    assert_eq!(
-        kinds,
-        [AuditKind::Granted, AuditKind::Ended],
-        "each event once"
-    );
-    file.mirror_loan(&ended, &AuditEvent::ended(&ended))
-        .unwrap();
-    assert_eq!(file.read_state().unwrap().loan_audit.len(), 2);
-}
-
 #[cfg(feature = "central-real-db-tests")]
 #[tokio::test]
-async fn postgres_and_dual_stores_keep_loans_in_tables() {
+async fn postgres_stores_keep_loans_in_tables() {
     if std::env::var("DATABASE_URL").is_err() {
         if std::env::var("CI").ok().as_deref() == Some("true") {
             panic!("DATABASE_URL must be set for PostgreSQL scenarios in CI");
         }
         return;
     }
-    for mode in [
-        super::super::StoreMode::Postgres,
-        super::super::StoreMode::Dual,
-    ] {
+    for mode in [super::super::StoreMode::Postgres] {
         let root = tempfile::tempdir().unwrap();
         let key = root.path().join("key");
         crate::central::vault::create_secret(&key, &[9; 32]).unwrap();
@@ -387,73 +354,6 @@ async fn backfill_copies_file_loans_with_their_audit_once() {
         .unwrap();
 }
 
-#[cfg(feature = "central-real-db-tests")]
-#[tokio::test]
-async fn a_retried_end_repairs_a_missed_dual_mirror() {
-    if std::env::var("DATABASE_URL").is_err() {
-        if std::env::var("CI").ok().as_deref() == Some("true") {
-            panic!("DATABASE_URL must be set for PostgreSQL scenarios in CI");
-        }
-        return;
-    }
-    let root = tempfile::tempdir().unwrap();
-    let key = root.path().join("key");
-    crate::central::vault::create_secret(&key, &[9; 32]).unwrap();
-    let shared = CentralStore::from_mode(super::super::StoreMode::Dual, root.path(), &key)
-        .await
-        .unwrap();
-    let (dual, control, schema) = shared.isolated_test_schema().await.unwrap();
-    bootstrap(&dual).await.unwrap();
-    seed_account(&dual, "a").await;
-    assert!(
-        dual.create_loan(&grant("missed", "a", i64::MAX / 2))
-            .await
-            .unwrap()
-    );
-    let CentralStore::Dual { file, postgres, .. } = &dual else {
-        unreachable!()
-    };
-    // The PostgreSQL end commits; its file mirror is lost.
-    postgres
-        .end_loan("missed", 2_000, "lender", EndReason::Revoked)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        file.read_state().unwrap().loans["missed"]
-            .ended_at
-            .is_none()
-    );
-    assert!(
-        dual.end_loan("missed", 3_000, "lender", EndReason::Revoked)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let mirrored = file.read_state().unwrap();
-    assert_eq!(mirrored.loans["missed"].ended_at, Some(2_000));
-    assert_eq!(
-        mirrored
-            .loan_audit
-            .iter()
-            .filter(|e| e.kind == AuditKind::Ended)
-            .count(),
-        1
-    );
-    // Another retry changes nothing.
-    dual.end_loan("missed", 4_000, "lender", EndReason::Revoked)
-        .await
-        .unwrap();
-    assert_eq!(
-        file.read_state().unwrap().loan_audit.len(),
-        mirrored.loan_audit.len()
-    );
-    control
-        .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
 async fn a_token_issue_succeeds_only_while_the_grant_is_active() {
     let root = tempfile::tempdir().unwrap();
@@ -498,10 +398,7 @@ async fn postgres_token_issue_succeeds_only_while_the_grant_is_active() {
         }
         return;
     }
-    for mode in [
-        super::super::StoreMode::Postgres,
-        super::super::StoreMode::Dual,
-    ] {
+    for mode in [super::super::StoreMode::Postgres] {
         let root = tempfile::tempdir().unwrap();
         let key = root.path().join("key");
         crate::central::vault::create_secret(&key, &[9; 32]).unwrap();

@@ -5,13 +5,13 @@ use std::path::Path;
 use anyhow::{Result, bail};
 
 use crate::api;
-use crate::commands::alias;
 use crate::commands::codex;
 use crate::commands::daemon_sync;
 use crate::commands::resets;
 use crate::commands::status;
 use crate::config;
 use crate::profile;
+use crate::store;
 
 /// `rate_limit_score` returns at least this whenever a rate-limit window is at
 /// 100% — i.e. the account has no usable headroom right now.
@@ -20,14 +20,14 @@ const RATE_LIMIT_SWITCH_THRESHOLD: f64 = 95.0;
 
 pub fn run(
     alias: Option<&str>,
-    _allow_billing: bool,
+    #[allow(unused_variables)] allow_billing: bool,
     allow_resets: bool,
     restart_daemon: bool,
 ) -> Result<()> {
     #[cfg(feature = "central-prototype")]
-    codexctl::central::native::refuse_while_enabled("codexctl use")?;
+    crate::central::native::refuse_while_enabled("codexctl use")?;
     #[cfg(feature = "central-prototype")]
-    if codexctl::central::native::activate(alias, _allow_billing, allow_resets, restart_daemon).map_err(|error| {
+    if crate::central::native::activate(alias, allow_billing, allow_resets, restart_daemon).map_err(|error| {
         if restart_daemon
             && config::default_paths()
                 .is_ok_and(|paths| crate::daemon::running_pid(&paths.codex_home()).is_some())
@@ -70,7 +70,7 @@ pub fn run_to_auth_json_excluding(
     allow_resets: bool,
     restart: daemon_sync::Restart,
 ) -> Result<()> {
-    let explicit = alias::optional(alias)?;
+    let explicit = alias.map(store::validate_alias).transpose()?;
     let selected = match explicit {
         Some(a) => {
             profile::get_profile(a)?;
@@ -79,7 +79,7 @@ pub fn run_to_auth_json_excluding(
         None => find_most_available_excluding(excluded_alias, allow_resets)?,
     };
     #[cfg(feature = "central-prototype")]
-    let _operation = codexctl::central::native::local_selection()?;
+    let _operation = crate::central::native::local_selection()?;
     let email = profile::switch_to_auth_json(&selected, auth_json)?;
     if explicit.is_some() {
         println!("switched to {} ({})", selected, email);
@@ -250,10 +250,11 @@ struct SelectionCandidate {
 
 /// Pick the most-available alias from scored candidates.
 ///
-/// Every mode keeps no-bill accounts ahead of billing accounts. Default
-/// (`reset_aware == false`) then uses the lowest `selection_score` (most
-/// headroom). Reset-aware then uses the soonest 7d reset, breaking ties by most
-/// headroom. If none have headroom, fall back to the least-bad safe class.
+/// Every mode keeps no-bill accounts ahead of billing accounts. Reset-aware
+/// (the default, `reset_aware == true`) uses the soonest 7d reset, breaking
+/// ties by most headroom. When `reset_aware == false`, selection uses the
+/// lowest `selection_score` (most headroom). If none have headroom, fall back
+/// to the least-bad safe class.
 fn select_most_available(scored: &[SelectionCandidate], reset_aware: bool) -> Option<&str> {
     if let Some(alias) = select_with_headroom(scored, reset_aware) {
         return Some(alias);
@@ -516,7 +517,7 @@ fn recovery_class(usage: &api::RateLimitResponse) -> Option<RecoveryClass> {
     }
     // Spend cap reached => overage closed => the account hard-stops at 100% and
     // never bills. Spend cap NOT reached => overage open => it draws credits ($).
-    let bills_credits = !usage.spend_control.as_ref().is_some_and(|s| s.reached);
+    let bills_credits = usage.allows_overage();
     let score = rate_limit_score(usage);
     if score >= RATE_LIMIT_EXHAUSTED {
         // A rate-limit window is already at 100%. The backend only reports a
@@ -598,7 +599,7 @@ fn rate_limit_score(usage: &api::RateLimitResponse) -> f64 {
 }
 
 fn selection_bills_credits(usage: &api::RateLimitResponse) -> bool {
-    !usage.spend_control.as_ref().is_some_and(|s| s.reached)
+    usage.allows_overage()
 }
 
 fn fetch_usages(

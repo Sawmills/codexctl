@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 
 use crate::api;
-use crate::commands::{adopt, alias, status};
+use crate::commands::{adopt, status};
 use crate::config::{self, Paths};
 use crate::profile;
 use crate::store;
@@ -22,6 +22,7 @@ trait CodexLoginRunner {
     /// answer arrives — and a guard against that window can only be tested by
     /// something that can act inside it. `pending` is the alias the question
     /// names, so a test can also check that it is the alias actually written.
+    #[cfg(test)]
     fn while_awaiting_approval(&mut self, pending: &str) {
         let _ = pending;
     }
@@ -40,7 +41,7 @@ impl CodexLoginRunner for CodexCliLoginRunner {
             .env("CODEX_HOME", codex_home);
         #[cfg(feature = "central-prototype")]
         let status = {
-            let operation = codexctl::central::native::local_operation(&config::default_paths()?)?;
+            let operation = crate::central::native::local_operation(&config::default_paths()?)?;
             operation.run_child(&mut command)?
         };
         #[cfg(not(feature = "central-prototype"))]
@@ -57,7 +58,7 @@ impl CodexLoginRunner for CodexCliLoginRunner {
 }
 
 pub fn run(alias: &str, label: Option<&str>, allow_adopt: bool) -> Result<()> {
-    let alias = alias::required(alias)?;
+    let alias = store::validate_alias(alias)?;
     let paths = config::default_paths()?;
     let mut runner = CodexCliLoginRunner;
     // The alias actually written may be label-qualified, so report that one.
@@ -91,7 +92,7 @@ fn run_from_with_consent(
     allow_adopt: bool,
     runner: &mut impl CodexLoginRunner,
 ) -> Result<String> {
-    let alias = alias::required(alias)?;
+    let alias = store::validate_alias(alias)?;
     // Validate before the device-auth flow starts. Failing after the operator
     // completed a browser login would read as a failed login even though the
     // profile was saved and made active.
@@ -103,10 +104,10 @@ fn run_from_with_consent(
     // what checking here is meant to prevent.
     let label = label.map(store::validate_label).transpose()?.flatten();
     #[cfg(feature = "central-prototype")]
-    let operation = codexctl::central::native::local_operation(paths)?;
+    let operation = crate::central::native::local_operation(paths)?;
     // Refuse before the browser login: refusing after it would discard it.
     #[cfg(feature = "central-prototype")]
-    codexctl::central::native::refuse_app_auth(paths, "codexctl login")?;
+    crate::central::native::refuse_app_auth(paths, "codexctl login")?;
     // A retained transfer marker owns this alias even after disconnect. Refuse
     // before authentication can revoke the grant owned by the server.
     store::require_local_auth(&store::profile_dir(paths, alias)?.join("auth.json"))?;
@@ -193,6 +194,7 @@ fn run_from_with_consent(
                 // without a timeout, so a question left unanswered would stall
                 // every other codexctl process, not just this one.
                 drop(lock);
+                #[cfg(test)]
                 runner.while_awaiting_approval(&pending);
                 // Either way nothing is saved, and the login has already
                 // happened — so neither outcome is a success.
@@ -342,11 +344,11 @@ fn resolve_target_alias(
                 if aliases.iter().any(|existing| existing == alias) {
                     return Ok(Resolution::Ready(alias.to_string()));
                 }
-                bail!(
-                    "this account is already saved under more than one alias ({}). \
-                     Remove the duplicates, or log in with one of them directly.",
-                    aliases.join(", ")
-                )
+                return Err(profile::ExistingSeat::ambiguous_error(
+                    &aliases,
+                    "account",
+                    "log in with",
+                ));
             }
             _ => {}
         }
@@ -383,11 +385,11 @@ fn resolve_target_alias(
             profile::ExistingSeat::Ambiguous(aliases)
                 if !aliases.iter().any(|existing| existing == alias) =>
             {
-                bail!(
-                    "this account is already saved under more than one alias ({}). \
-                     Remove the duplicates, or log in with one of them directly.",
-                    aliases.join(", ")
-                )
+                return Err(profile::ExistingSeat::ambiguous_error(
+                    aliases,
+                    "account",
+                    "log in with",
+                ));
             }
             _ => {}
         }
@@ -420,11 +422,11 @@ fn resolve_target_alias(
             // holds something this account cannot be matched to, so membership
             // says only that the credential is stored there — which for an
             // exact-token match can mean a profile for another workspace.
-            bail!(
-                "this account is already saved under more than one alias ({}). \
-                 Remove the duplicates, or log in with one of them directly.",
-                aliases.join(", ")
-            )
+            return Err(profile::ExistingSeat::ambiguous_error(
+                &aliases,
+                "account",
+                "log in with",
+            ));
         }
         profile::ExistingSeat::None => {}
     }

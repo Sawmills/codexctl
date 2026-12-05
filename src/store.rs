@@ -345,6 +345,8 @@ mod tests {
     #[test]
     fn alias_validation_rejects_path_syntax() {
         for alias in [
+            "",
+            "   ",
             "../escape",
             "a/b",
             "a\\b",

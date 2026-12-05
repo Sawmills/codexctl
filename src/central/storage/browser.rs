@@ -201,10 +201,29 @@ impl CentralStore {
             Ok(())
         }).await
     }
+}
 
+/// True when the browser session belongs to `user_id`, has not expired, and
+/// carries a verified sign-in within the fresh-auth window (-630s..+30s).
+/// Single owner shared by browser reset and browser removal authorization.
+pub(super) async fn session_is_fresh<C: tokio_postgres::GenericClient + Sync>(
+    client: &C,
+    token_hash: &str,
+    user_id: &str,
+) -> Result<bool> {
+    Ok(client
+        .query_opt(
+            "SELECT auth_time_verified AND signed_in_at BETWEEN clock_timestamp()-interval '630 seconds' AND clock_timestamp()+interval '30 seconds' FROM browser_sessions WHERE token_hash=$1 AND user_id=$2 AND expires_at>clock_timestamp()",
+            &[&token_hash, &user_id],
+        )
+        .await?
+        .is_some_and(|row| row.get::<_, bool>(0)))
+}
+
+impl CentralStore {
     pub(super) fn browser_store(&self) -> Result<&PostgresStore> {
         match self {
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => Ok(db),
+            Self::Postgres(db) => Ok(db),
             Self::File(_) => bail!("shared browser sessions require PostgreSQL"),
         }
     }
@@ -219,7 +238,7 @@ impl CentralStore {
         let hash = vault::digest(challenge.as_bytes());
         let encrypted = vault::encrypt_bytes(&db.key, payload)?;
         bounded_db(async {
-            let mut connection = db.transaction_client(&db.browser_logins).await?;
+            let mut connection = db.browser_login_client().await?;
             let tx = connection.transaction().await?;
             // Count after the cross-pod lock so each insertion sees its predecessor.
             tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended(current_schema(),73912758))", &[]).await?;
@@ -243,7 +262,7 @@ impl CentralStore {
         let db = self.browser_store()?;
         let hash = vault::digest(token.as_bytes());
         bounded_db(async {
-            let mut connection = db.transaction_client(&db.browser_sessions).await?;
+            let mut connection = db.browser_session_client().await?;
             let tx = connection.transaction().await?;
             // Serialize the count and insertion across replicas, not just this connection.
             tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended(current_schema(),73912757))", &[]).await?;
@@ -335,7 +354,7 @@ mod tests {
         let CentralStore::Postgres(replica_db) = &mut replica else {
             unreachable!()
         };
-        replica_db.client = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+        replica_db.reset_connections();
         assert!(
             store
                 .record_browser_user("company-user", "person@example.invalid")

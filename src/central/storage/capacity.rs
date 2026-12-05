@@ -131,7 +131,7 @@ impl CentralStore {
                     Ok(result)
                 }).await?
             }
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => bounded_db(async {
+            Self::Postgres(db) => bounded_db(async {
                 // The bounded expiry pass commits separately from policy locks.
                 db.client().await?.execute(EXPIRE_SQL, &[&now]).await?;
                 let mut connection = db.admission_client().await?;
@@ -358,7 +358,7 @@ mod tests {
         );
         let mut replica = store.clone();
         if let CentralStore::Postgres(db) = &mut replica {
-            db.admission = Arc::new(tokio::sync::Mutex::new(None));
+            db.reset_connections();
         }
         let other = CapacityRecovery::new(replica.clone(), "test".into());
         assert_eq!(
@@ -579,7 +579,7 @@ mod tests {
         super::super::test_support::bootstrap(&first).await.unwrap();
         let mut replica = first.clone();
         if let CentralStore::Postgres(db) = &mut replica {
-            db.admission = Arc::new(tokio::sync::Mutex::new(None));
+            db.reset_connections();
         }
         for _ in 0..40 {
             assert!(

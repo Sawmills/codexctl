@@ -1,6 +1,7 @@
 //! Which upstream failures get retry advice, and how long a failure streak may
 //! keep advising before Codex is allowed to stop.
 
+use crate::MutexExt;
 use std::{
     collections::HashMap,
     hash::{BuildHasher, Hasher},
@@ -25,16 +26,7 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(60);
 /// Codex treats these as final (`codex-api/src/api_bridge.rs` 429 branch and
 /// `sse/responses_error.rs`). A retry would hide a usage, billing or plan stop
 /// from the quota guard, so they never get advice. Matched in `type` and `code`.
-const TERMINAL: &[&str] = &[
-    "usage_limit_reached",
-    "usage_not_included",
-    "insufficient_quota",
-    "credit_balance_exhausted",
-    "organization_spend_limit_exceeded",
-    "project_spend_limit_exceeded",
-    "organization_usage_limit_exceeded",
-    "flex_unavailable",
-];
+const TERMINAL: &[&str] = crate::outcomes::TERMINAL_QUOTA_CODES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Kind {
@@ -289,7 +281,7 @@ pub(super) struct RequestGuard {
 
 impl RequestGuard {
     pub(super) fn new(streaks: &Arc<Mutex<Streaks>>, thread: &str, now: Instant) -> Self {
-        streaks.lock().expect("streak lock").request(thread, now);
+        crate::lock_unpoisoned(streaks).request(thread, now);
         Self {
             streaks: streaks.clone(),
             thread: thread.to_owned(),
@@ -300,8 +292,7 @@ impl RequestGuard {
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         self.streaks
-            .lock()
-            .expect("streak lock")
+            .lock_unpoisoned()
             .finish_request(&self.thread, Instant::now());
     }
 }

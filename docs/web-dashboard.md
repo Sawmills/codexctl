@@ -193,8 +193,7 @@ Install Chromium's OS libraries if needed with Playwright's `install-deps chromi
 The harness captures light/dark desktop and phone views, checks WCAG A/AA rules with
 axe, and exercises Revoke form submission under CSP, touch targets, copy buttons,
 polling, hostile-looking text, and session loss.
-Hosted CI remains the full Rust/platform/build/audit/Trunk gate. HQ owns deployment;
-Amir approves the visual design before merge. Ship after v0.1.35.
+Hosted CI remains the full Rust/platform/build/audit/Trunk gate.
 
 ## Revoke on PostgreSQL
 

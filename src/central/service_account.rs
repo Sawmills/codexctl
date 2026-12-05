@@ -54,7 +54,7 @@ fn environment() -> Result<Option<Environment>> {
 }
 
 /// Service jobs use subscription capacity only and never inherit human auth.
-pub fn enabled() -> Result<bool> {
+pub(crate) fn enabled() -> Result<bool> {
     Ok(environment()?.is_some())
 }
 

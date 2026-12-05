@@ -6,7 +6,7 @@
 //! stale client fails clearly instead of reaching another account.
 use super::{
     managed::{
-        Broker, HttpError, account_key, launch_owner, normalize_alias, previous_owner_exited,
+        AccountServer, HttpError, account_key, launch_owner, normalize_alias, previous_owner_exited,
     },
     relogin, vault,
 };
@@ -153,7 +153,7 @@ pub(super) fn recover(state: &Path, key: &Path) -> Result<()> {
 }
 
 pub(super) async fn rename(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     body: Result<Json<RenameRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Result<Response, HttpError> {
@@ -324,7 +324,7 @@ pub(super) async fn rename(
 
 /// This user's renamed aliases, so a machine can drop its stale records.
 pub(super) async fn renamed_aliases(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
     let device = broker.authorize(&headers).await?;
@@ -339,7 +339,7 @@ pub(super) async fn renamed_aliases(
 }
 
 /// 404 for an alias that was renamed, naming the alias that replaced it.
-pub(super) fn renamed_error(broker: &Broker, user: &str, alias: &str) -> Option<HttpError> {
+pub(super) fn renamed_error(broker: &AccountServer, user: &str, alias: &str) -> Option<HttpError> {
     let current = renamed_to(&broker.state, user, alias).ok().flatten()?;
     let mut error = broker.error(StatusCode::NOT_FOUND, "account_renamed");
     error.alias = Some(current);

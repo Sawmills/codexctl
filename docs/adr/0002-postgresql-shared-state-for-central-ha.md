@@ -14,11 +14,10 @@ refresh, so a pod-level mutex is insufficient. Enrollment challenges and usage
 caches are process-local, which also makes a multi-pod Service inconsistent.
 
 Sawmills already operates encrypted private PostgreSQL/RDS for durable service
-state and applies schema migrations with a Kubernetes migration job
-(`/home/amir/Code/agent-platform/infra/README.md:27-43`, `62-69`). Another
-Sawmills design uses PostgreSQL leader election so only one replica runs shared
-scheduled work, with takeover after leader loss
-(`/home/amir/Code/condition-curator-saw12143-proof/docs/plans/2026-08-20-saw-10050-batch-monitor-reads.md:251-257`).
+state and applies schema migrations with a Kubernetes migration job (see the
+internal `agent-platform` infra README). Another Sawmills design uses PostgreSQL
+leader election so only one replica runs shared scheduled work, with takeover
+after leader loss (see internal SAW-10050 batch monitor design).
 
 ## Decision
 

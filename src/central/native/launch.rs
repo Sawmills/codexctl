@@ -621,6 +621,7 @@ fn prepare_pinned_codex(
         connection.approved_billing_class,
         !included_only,
     );
+    selection.flush(&paths.codexctl_dir());
     Ok(PinnedLaunch {
         prepared: Some(prepared),
         _owner: owner,

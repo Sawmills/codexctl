@@ -2,7 +2,6 @@ use anyhow::{Context, Result};
 
 use crate::api;
 use crate::commands::adopt;
-use crate::commands::alias;
 use crate::config;
 use crate::profile;
 use crate::store;
@@ -10,7 +9,7 @@ use std::io::IsTerminal;
 
 pub fn run(alias: Option<&str>, label: Option<&str>, allow_adopt: bool) -> Result<()> {
     #[cfg(feature = "central-prototype")]
-    codexctl::central::native::refuse_while_enabled("codexctl save")?;
+    crate::central::native::refuse_while_enabled("codexctl save")?;
     // Consent has to name what it consents to. Without an alias, `save` derives
     // one from the token's email claim, so the flag would pre-approve replacing
     // whichever profile that resolves to — and one login can hold seats in
@@ -30,7 +29,7 @@ pub fn run(alias: Option<&str>, label: Option<&str>, allow_adopt: bool) -> Resul
 
     let paths = config::default_paths()?;
     #[cfg(feature = "central-prototype")]
-    let _operation = codexctl::central::native::local_operation(&paths)?;
+    let _operation = crate::central::native::local_operation(&paths)?;
     let auth_path = paths.codex_auth_json();
     if !auth_path.exists() {
         anyhow::bail!(
@@ -47,8 +46,9 @@ pub fn run(alias: Option<&str>, label: Option<&str>, allow_adopt: bool) -> Resul
     let email = identity
         .email
         .clone()
-        .or_else(|| fetch_email(&auth.access_token));
-    let resolved_alias = match alias::optional(alias)? {
+        .or_else(|| api::fetch_email(&auth.access_token));
+    let explicit_alias = alias.map(store::validate_alias).transpose()?;
+    let resolved_alias = match explicit_alias {
         Some(a) => a.to_string(),
         None => match &email {
             Some(e) => store::validate_alias(e)
@@ -90,11 +90,9 @@ pub fn run(alias: Option<&str>, label: Option<&str>, allow_adopt: bool) -> Resul
         profile::ExistingSeat::Ambiguous(aliases)
             if !aliases.iter().any(|saved| saved == &resolved_alias) =>
         {
-            anyhow::bail!(
-                "this account is already saved under more than one alias ({}). \
-                 Remove the duplicates, or save to one of them directly.",
-                aliases.join(", ")
-            )
+            return Err(profile::ExistingSeat::ambiguous_error(
+                &aliases, "account", "save to",
+            ));
         }
         _ => resolved_alias,
     };
@@ -128,7 +126,7 @@ pub fn run(alias: Option<&str>, label: Option<&str>, allow_adopt: bool) -> Resul
             &resolved_alias,
             auth.account_id.as_deref(),
             &api::token_logins(&auth.access_token),
-            alias::optional(alias)?.is_some(),
+            explicit_alias.is_some(),
         )?;
         // Read before the question is asked: this is the credential the operator
         // is being shown and agreeing to replace. Reading it afterwards would
@@ -203,14 +201,16 @@ pub fn run(alias: Option<&str>, label: Option<&str>, allow_adopt: bool) -> Resul
     let saved = save_verified_snapshot(
         &lock,
         &paths,
-        &resolved_alias,
-        label,
-        email.as_deref(),
-        &snapshot,
-        &auth,
-        alias::optional(alias)?.is_some(),
-        confirmed_state,
-        adoption_approved,
+        VerifiedSave {
+            alias: &resolved_alias,
+            label,
+            email: email.as_deref(),
+            snapshot: &snapshot,
+            verified: &auth,
+            alias_was_explicit: explicit_alias.is_some(),
+            confirmed_state,
+            adoption_approved,
+        },
     );
     let _ = std::fs::remove_file(&snapshot);
     saved?;
@@ -219,26 +219,33 @@ pub fn run(alias: Option<&str>, label: Option<&str>, allow_adopt: bool) -> Resul
     Ok(())
 }
 
-/// The locked half of `save`, working only from the snapshot taken above.
-#[allow(clippy::too_many_arguments)]
-fn save_verified_snapshot(
-    lock: &store::StoreLock,
-    paths: &config::Paths,
-    resolved_alias: &str,
-    label: Option<&str>,
-    email: Option<&str>,
-    snapshot: &std::path::Path,
-    verified: &api::AuthJson,
+/// Inputs for the locked write half of `save`, captured once before the lock
+/// so TOCTOU checks verify the exact bytes and operator approval.
+struct VerifiedSave<'a> {
+    alias: &'a str,
+    label: Option<&'a str>,
+    email: Option<&'a str>,
+    snapshot: &'a std::path::Path,
+    verified: &'a api::AuthJson,
     alias_was_explicit: bool,
     confirmed_state: Option<Option<Vec<u8>>>,
     adoption_approved: bool,
+}
+
+/// The locked half of `save`, working only from the snapshot taken above.
+fn save_verified_snapshot(
+    lock: &store::StoreLock,
+    paths: &config::Paths,
+    request: VerifiedSave<'_>,
 ) -> Result<()> {
-    let live_now = api::read_auth_json(snapshot)?;
+    let resolved_alias = request.alias;
+    let live_now = api::read_auth_json(request.snapshot)?;
     // The workspace can change without the token changing: `auth.json` carries
     // an explicit `account_id` that `read_auth_json` prefers over the JWT claim,
     // so comparing tokens alone would let a switched workspace through under the
     // alias and email resolved for the previous one.
-    if live_now.access_token != verified.access_token || live_now.account_id != verified.account_id
+    if live_now.access_token != request.verified.access_token
+        || live_now.account_id != request.verified.account_id
     {
         anyhow::bail!(
             "the active account changed while this save was preparing. \
@@ -264,11 +271,9 @@ fn save_verified_snapshot(
         profile::ExistingSeat::Ambiguous(aliases)
             if !aliases.iter().any(|saved| saved == resolved_alias) =>
         {
-            anyhow::bail!(
-                "this account is already saved under more than one alias ({}). \
-                 Remove the duplicates, or save to one of them directly.",
-                aliases.join(", ")
-            )
+            return Err(profile::ExistingSeat::ambiguous_error(
+                &aliases, "account", "save to",
+            ));
         }
         _ => {}
     }
@@ -276,7 +281,7 @@ fn save_verified_snapshot(
     // against the snapshot rather than the live file, since that is what will be
     // written.
     refuse_a_duplicate_of(
-        &profile::exact_token_seat(paths, snapshot)
+        &profile::exact_token_seat(paths, request.snapshot)
             .context("could not check which profile holds this credential")?,
         resolved_alias,
     )?;
@@ -289,15 +294,15 @@ fn save_verified_snapshot(
             resolved_alias,
             live_now.account_id.as_deref(),
             &api::token_logins(&live_now.access_token),
-            alias_was_explicit,
-        )? && !adoption_approved
+            request.alias_was_explicit,
+        )? && !request.adoption_approved
         {
             return Err(adopt::refusal(resolved_alias, stored.as_deref()));
         }
         // Re-prompting is not an option with the lock held, so an approval that
         // no longer describes what is stored is refused instead of reused.
         let dir = store::profile_dir(paths, resolved_alias)?;
-        match &confirmed_state {
+        match &request.confirmed_state {
             // The profile appeared while this command was deciding, so nobody
             // approved overwriting it.
             None => anyhow::bail!(
@@ -313,8 +318,14 @@ fn save_verified_snapshot(
             Some(_) => {}
         }
     }
-    profile::save_live_profile_locked(lock, paths, resolved_alias, email, snapshot)?;
-    if let Some(label) = label {
+    profile::save_live_profile_locked(
+        lock,
+        paths,
+        resolved_alias,
+        request.email,
+        request.snapshot,
+    )?;
+    if let Some(label) = request.label {
         profile::set_label_locked(lock, paths, resolved_alias, Some(label))?;
     }
     Ok(())
@@ -363,11 +374,11 @@ fn refuse_a_duplicate_of(seat: &profile::ExistingSeat, resolved_alias: &str) -> 
         profile::ExistingSeat::Ambiguous(aliases)
             if !aliases.iter().any(|owner| owner == resolved_alias) =>
         {
-            anyhow::bail!(
-                "this credential is already saved under more than one alias ({}). \
-                 Remove the duplicates, or save to one of them directly.",
-                aliases.join(", ")
-            )
+            Err(profile::ExistingSeat::ambiguous_error(
+                aliases,
+                "credential",
+                "save to",
+            ))
         }
         _ => Ok(()),
     }
@@ -429,30 +440,33 @@ fn classify_overwrite(
     )
 }
 
-fn fetch_email(access_token: &str) -> Option<String> {
-    let client = api::blocking_http_client().ok()?;
-    let resp = client
-        .get("https://chatgpt.com/backend-api/me")
-        .bearer_auth(access_token)
-        .send()
-        .ok()?;
-
-    if !resp.status().is_success() {
-        return None;
-    }
-
-    #[derive(serde::Deserialize)]
-    struct MeResponse {
-        email: Option<String>,
-    }
-
-    let me: MeResponse = resp.json().ok()?;
-    me.email
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn save_work(
+        lock: &store::StoreLock,
+        paths: &config::Paths,
+        snapshot: &std::path::Path,
+        verified: &api::AuthJson,
+        confirmed_state: Option<Option<Vec<u8>>>,
+        adoption_approved: bool,
+    ) -> Result<()> {
+        save_verified_snapshot(
+            lock,
+            paths,
+            VerifiedSave {
+                alias: "work",
+                label: None,
+                email: None,
+                snapshot,
+                verified,
+                alias_was_explicit: true,
+                confirmed_state,
+                adoption_approved,
+            },
+        )
+    }
     use crate::config::Paths;
 
     const JWT_HDR: &str = "eyJhbGciOiJub25lIn0";
@@ -512,10 +526,7 @@ mod tests {
 
         let lock = store::lock(&paths).unwrap();
         let verified = api::read_auth_json(&snapshot).unwrap();
-        let error = save_verified_snapshot(
-            &lock, &paths, "work", None, None, &snapshot, &verified, true, approved, false,
-        )
-        .unwrap_err();
+        let error = save_work(&lock, &paths, &snapshot, &verified, approved, false).unwrap_err();
 
         assert!(error.to_string().contains("--allow-adopt"), "{error}");
         assert!(
@@ -536,10 +547,7 @@ mod tests {
 
         let lock = store::lock(&paths).unwrap();
         let verified = api::read_auth_json(&snapshot).unwrap();
-        save_verified_snapshot(
-            &lock, &paths, "work", None, None, &snapshot, &verified, true, approved, true,
-        )
-        .unwrap();
+        save_work(&lock, &paths, &snapshot, &verified, approved, true).unwrap();
 
         assert!(
             stored(&paths).contains(&incoming),
@@ -569,10 +577,7 @@ mod tests {
         let approved = Some(Some(auth_bytes(&token("legacy")).into_bytes()));
         let lock = store::lock(&paths).unwrap();
         let verified = api::read_auth_json(&snapshot).unwrap();
-        let error = save_verified_snapshot(
-            &lock, &paths, "work", None, None, &snapshot, &verified, true, approved, true,
-        )
-        .unwrap_err();
+        let error = save_work(&lock, &paths, &snapshot, &verified, approved, true).unwrap_err();
 
         assert!(error.to_string().contains("winner"), "{error}");
         assert!(
@@ -633,10 +638,7 @@ mod tests {
 
         let lock = store::lock(&paths).unwrap();
         let verified = api::read_auth_json(&snapshot).unwrap();
-        let error = save_verified_snapshot(
-            &lock, &paths, "work", None, None, &snapshot, &verified, true, approved, false,
-        )
-        .unwrap_err();
+        let error = save_work(&lock, &paths, &snapshot, &verified, approved, false).unwrap_err();
 
         assert!(
             error.to_string().contains("changed while this save"),
@@ -653,10 +655,7 @@ mod tests {
 
         let lock = store::lock(&paths).unwrap();
         let verified = api::read_auth_json(&snapshot).unwrap();
-        let error = save_verified_snapshot(
-            &lock, &paths, "work", None, None, &snapshot, &verified, true, None, false,
-        )
-        .unwrap_err();
+        let error = save_work(&lock, &paths, &snapshot, &verified, None, false).unwrap_err();
 
         assert!(
             error.to_string().contains("created by another process"),
@@ -677,10 +676,7 @@ mod tests {
         let verified = api::read_auth_json(&before).unwrap();
 
         let lock = store::lock(&paths).unwrap();
-        let error = save_verified_snapshot(
-            &lock, &paths, "work", None, None, &snapshot, &verified, true, approved, false,
-        )
-        .unwrap_err();
+        let error = save_work(&lock, &paths, &snapshot, &verified, approved, false).unwrap_err();
 
         assert!(
             error.to_string().contains("active account changed"),
@@ -697,10 +693,7 @@ mod tests {
 
         let lock = store::lock(&paths).unwrap();
         let verified = api::read_auth_json(&snapshot).unwrap();
-        save_verified_snapshot(
-            &lock, &paths, "work", None, None, &snapshot, &verified, true, approved, false,
-        )
-        .unwrap();
+        save_work(&lock, &paths, &snapshot, &verified, approved, false).unwrap();
 
         assert!(
             stored(&paths).contains(&token("live")),

@@ -1,5 +1,5 @@
 //! HTML adaptation only; removal policy and credential custody stay in removal.
-use super::{Broker, HttpError, actions, document, enrollment, login, vault};
+use super::{AccountServer, HttpError, actions, document, enrollment, login, vault};
 use axum::{
     Form,
     extract::{Query, State},
@@ -70,7 +70,7 @@ pub(super) struct Input {
 }
 
 pub(super) async fn submit(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     Form(input): Form<Input>,
 ) -> Result<Response, HttpError> {
@@ -114,7 +114,7 @@ pub(super) struct QueryInput {
 }
 
 pub(super) async fn page(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     Query(input): Query<QueryInput>,
 ) -> Result<Response, HttpError> {

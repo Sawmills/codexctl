@@ -28,7 +28,7 @@ struct WhoamiJson {
 
 pub fn run(json: bool) -> Result<()> {
     #[cfg(feature = "central-prototype")]
-    if let Some(alias) = codexctl::central::native::active_alias()? {
+    if let Some(alias) = crate::central::native::active_alias()? {
         if json {
             let doc = WhoamiJson {
                 mode: "server",
@@ -49,7 +49,7 @@ pub fn run(json: bool) -> Result<()> {
     }
 
     #[cfg(feature = "central-prototype")]
-    if let Some(app_auth) = codexctl::central::native::app_auth_snapshot()? {
+    if let Some(app_auth) = crate::central::native::app_auth_snapshot()? {
         if app_auth.file_is_ours {
             if json {
                 let doc = WhoamiJson {

@@ -1,11 +1,11 @@
 use super::*;
-use crate::central::server::TokenResponse;
+use crate::central::owner::TokenResponse;
 use crate::central::storage::test_support::bootstrap;
 use std::{sync::atomic::AtomicUsize, time::Duration};
 
 struct Fixture {
     _root: tempfile::TempDir,
-    broker: Broker,
+    broker: AccountServer,
     headers: HeaderMap,
     requests: Arc<AtomicUsize>,
     fail: Arc<AtomicBool>,
@@ -105,7 +105,7 @@ impl Fixture {
         let http = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
-        let broker = Broker {
+        let broker = AccountServer {
             state,
             key,
             binary: "unused".into(),
@@ -481,20 +481,20 @@ async fn deferred_recovery_does_not_reopen_a_newer_owner_fence() {
         let mut owner = owner_ref.lock().await;
         owner.fence(false);
     }
-    settle_background_recovery(
-        owner_ref.clone(),
-        fixture.broker.settlements.clone(),
-        None,
-        None,
-        None,
+    settle_background_recovery(BackgroundRecovery {
+        owner_ref: owner_ref.clone(),
+        settlements: fixture.broker.settlements.clone(),
+        central: None,
+        lease: None,
+        lease_window: None,
         before,
-        SettlementRecovery::Available,
-        0,
+        recovery: SettlementRecovery::Available,
+        recovery_generation: 0,
         permit,
         renew_done,
-        None,
-        Arc::new(AtomicBool::new(false)),
-    )
+        renew_task: None,
+        stopping: Arc::new(AtomicBool::new(false)),
+    })
     .await;
     assert!(!owner_ref.lock().await.available);
     assert!(permits.try_acquire().is_ok());
@@ -527,7 +527,10 @@ async fn rejected_shared_settlement_releases_lease_and_shutdown_permit() {
             let owner_ref = fixture.broker.owners.read().await["fixture"].1.clone();
             let (before, record) = {
                 let owner = owner_ref.lock().await;
-                (owner.vault.clone(), Broker::owner_record(&owner).unwrap())
+                (
+                    owner.vault.clone(),
+                    AccountServer::owner_record(&owner).unwrap(),
+                )
             };
             central.save_account(&record).await.unwrap();
             let lease = central
@@ -543,20 +546,20 @@ async fn rejected_shared_settlement_releases_lease_and_shutdown_permit() {
             let renew_done = Arc::new(AtomicBool::new(false));
             tokio::time::timeout(
                 Duration::from_secs(3),
-                settle_background_recovery(
-                    owner_ref.clone(),
-                    fixture.broker.settlements.clone(),
-                    Some(central.clone()),
-                    Some(lease.clone()),
-                    None,
+                settle_background_recovery(BackgroundRecovery {
+                    owner_ref: owner_ref.clone(),
+                    settlements: fixture.broker.settlements.clone(),
+                    central: Some(central.clone()),
+                    lease: Some(lease.clone()),
+                    lease_window: None,
                     before,
-                    SettlementRecovery::Available,
-                    0,
+                    recovery: SettlementRecovery::Available,
+                    recovery_generation: 0,
                     permit,
-                    renew_done.clone(),
-                    None,
-                    Arc::new(AtomicBool::new(stopping)),
-                ),
+                    renew_done: renew_done.clone(),
+                    renew_task: None,
+                    stopping: Arc::new(AtomicBool::new(stopping)),
+                }),
             )
             .await
             .expect("definitive rejection must finish settlement, including shutdown");
@@ -1090,7 +1093,7 @@ async fn disconnected_import_waiting_for_admission_does_not_leave_detached_work(
         .acquire_many_owned(128)
         .await
         .unwrap();
-    let mut request = Box::pin(import(
+    let mut request = Box::pin(super::import::import(
         State(fixture.broker.clone()),
         fixture.headers.clone(),
         Ok(Json(Import {
@@ -1124,7 +1127,7 @@ async fn disconnected_import_waiting_for_admission_does_not_leave_detached_work(
     drop(drained);
 }
 
-async fn list(broker: Broker, headers: HeaderMap) -> Value {
+async fn list(broker: AccountServer, headers: HeaderMap) -> Value {
     let response = accounts(State(broker), headers)
         .await
         .unwrap_or_else(IntoResponse::into_response);
@@ -1191,7 +1194,7 @@ async fn legacy_usage_refresh_replaces_fields_and_failure_preserves_delivery() {
 }
 
 #[tokio::test]
-async fn b8_usage_5xx_keeps_the_owner_available_and_counts_one_attempt() {
+async fn usage_5xx_keeps_the_owner_available_and_counts_one_attempt() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     fixture.fail.store(true, Ordering::SeqCst);
 
@@ -1222,7 +1225,7 @@ async fn b8_usage_5xx_keeps_the_owner_available_and_counts_one_attempt() {
 }
 
 #[tokio::test]
-async fn b8_usage_timeout_keeps_token_delivery_working() {
+async fn usage_timeout_keeps_token_delivery_working() {
     let fixture = Fixture::new(Duration::from_millis(100)).await;
     fixture.hold.store(true, Ordering::SeqCst);
 
@@ -1244,7 +1247,7 @@ async fn b8_usage_timeout_keeps_token_delivery_working() {
 }
 
 #[tokio::test]
-async fn b8_slow_usage_does_not_hold_the_token_lock() {
+async fn slow_usage_does_not_hold_the_token_lock() {
     let fixture = Fixture::new(Duration::from_secs(5)).await;
     fixture.hold.store(true, Ordering::SeqCst);
     let listing = fixture.spawn_list();
@@ -1266,7 +1269,7 @@ async fn b8_slow_usage_does_not_hold_the_token_lock() {
 }
 
 #[tokio::test]
-async fn b8_concurrent_polls_share_one_usage_request() {
+async fn concurrent_polls_share_one_usage_request() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
 
     let (first, second, third) = tokio::join!(fixture.list(), fixture.list(), fixture.list());
@@ -1283,7 +1286,7 @@ async fn b8_concurrent_polls_share_one_usage_request() {
 }
 
 #[tokio::test]
-async fn b8_expired_cache_refreshes_once_and_reports_age() {
+async fn expired_cache_refreshes_once_and_reports_age() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     fixture.list().await;
     fixture.broker.catalog.expire().await;
@@ -1305,7 +1308,7 @@ async fn b8_expired_cache_refreshes_once_and_reports_age() {
 }
 
 #[tokio::test]
-async fn b8_failed_refresh_retains_stale_usage_without_selection_permission() {
+async fn failed_refresh_retains_stale_usage_without_selection_permission() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     assert_eq!(fixture.list().await["credits"]["balance"], "0");
     fixture.broker.catalog.expire().await;
@@ -1334,7 +1337,7 @@ async fn b8_failed_refresh_retains_stale_usage_without_selection_permission() {
 }
 
 #[tokio::test]
-async fn b8_usage_recovers_after_the_failed_attempt_cooldown() {
+async fn usage_recovers_after_the_failed_attempt_cooldown() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     fixture.fail.store(true, Ordering::SeqCst);
     fixture.list().await;
@@ -1355,7 +1358,7 @@ async fn b8_usage_recovers_after_the_failed_attempt_cooldown() {
 }
 
 #[tokio::test]
-async fn b8_credential_rotation_discards_inflight_usage_evidence() {
+async fn credential_rotation_discards_inflight_usage_evidence() {
     let fixture = Fixture::new(Duration::from_secs(5)).await;
     fixture.hold.store(true, Ordering::SeqCst);
     let listing = fixture.spawn_list();
@@ -1391,7 +1394,7 @@ async fn b8_credential_rotation_discards_inflight_usage_evidence() {
 }
 
 #[tokio::test]
-async fn b8_listing_never_recovers_an_unavailable_owner() {
+async fn listing_never_recovers_an_unavailable_owner() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     fixture.broker.owners.read().await["fixture"]
         .1
@@ -1414,7 +1417,7 @@ async fn b8_listing_never_recovers_an_unavailable_owner() {
 }
 
 #[tokio::test]
-async fn b8_known_routing_refusal_prevents_selection_with_fresh_usage() {
+async fn known_routing_refusal_prevents_selection_with_fresh_usage() {
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     fixture.list().await;
     fixture.broker.owners.read().await["fixture"]
@@ -1435,7 +1438,7 @@ async fn b8_known_routing_refusal_prevents_selection_with_fresh_usage() {
 }
 
 #[tokio::test]
-async fn b8_expired_access_does_not_fetch_or_alert() {
+async fn expired_access_does_not_fetch_or_alert() {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let fixture = Fixture::new(Duration::from_secs(2)).await;
     let claims = json!({"sub":"synthetic-login","exp":1,"https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-seat"}});
@@ -1759,7 +1762,7 @@ impl Fixture {
         owner.vault.revision = 1;
         vault::save(&owner.state, &owner.key, &owner.vault).unwrap();
         central
-            .save_account(&Broker::owner_record(&owner).unwrap())
+            .save_account(&AccountServer::owner_record(&owner).unwrap())
             .await
             .unwrap();
         let root = self._root.path();
@@ -1794,7 +1797,7 @@ async fn session_observation_outage_does_not_delay_tokens_and_dual_keeps_local_c
         );
         return;
     }
-    for mode in [StoreMode::Dual, StoreMode::Postgres] {
+    for mode in [StoreMode::Postgres] {
         let mut fixture = Fixture::new(Duration::from_secs(1)).await;
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         let claims = json!({"sub":"synthetic-login","iat":2000000000_u64,"exp":4102444800_u64,"https://api.openai.com/auth":{"chatgpt_account_id":"synthetic-seat","chatgpt_plan_type":"pro"}});
@@ -1920,33 +1923,17 @@ async fn session_observation_outage_does_not_delay_tokens_and_dual_keeps_local_c
             StatusCode::OK
         );
         let account = listing.await.unwrap();
-        assert_eq!(
-            account["liveSessions"],
-            if mode == StoreMode::Dual {
-                json!(2)
-            } else {
-                Value::Null
-            }
-        );
+        assert_eq!(account["liveSessions"], Value::Null);
         assert_eq!(
             fixture.broker.failures.lock().unwrap()["live_session_failed"].count,
             4
         );
         control.batch_execute("ROLLBACK").await.unwrap();
-        assert_eq!(
-            fixture.list().await["liveSessions"],
-            if mode == StoreMode::Dual {
-                json!(2)
-            } else {
-                json!(1)
-            },
-            "a stale successful database read must preserve the Dual local lower bound"
-        );
+        assert_eq!(fixture.list().await["liveSessions"], json!(1));
         let summary = account.clone();
         let account: Account = serde_json::from_value(account).unwrap();
-        assert_eq!(
-            crate::central::remote::select_for_codex(&[account]).is_ok(),
-            mode == StoreMode::Dual,
+        assert!(
+            crate::central::remote::select_for_codex(&[account]).is_err(),
             "{summary}"
         );
         assert_eq!(fixture.token().await, StatusCode::OK);
@@ -2352,7 +2339,7 @@ async fn postgres_catalog_reconciles_peer_renewal_and_rotation_without_spawning_
 
     let mut fixture = Fixture::with_expiry(Duration::from_secs(2), Some(1)).await;
     let initial = CentralStore::from_mode(
-        StoreMode::Postgres,
+        super::super::storage::StoreMode::Postgres,
         &fixture.broker.state,
         &fixture.broker.key,
     )
@@ -2378,7 +2365,7 @@ async fn postgres_catalog_reconciles_peer_renewal_and_rotation_without_spawning_
         owner.persist_shared_revision(1).unwrap();
         owner.available = false;
         owner.routing_refused = false;
-        Broker::owner_record(&owner).unwrap()
+        AccountServer::owner_record(&owner).unwrap()
     };
 
     // 1. Baseline: no peer revision advance -> listing keeps owner unavailable with 0 usage fetches.

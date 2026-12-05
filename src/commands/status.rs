@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use anyhow::Result;
 use comfy_table::{Cell, Color, Table, presets::UTF8_FULL_CONDENSED};
 
-use codexctl::status_format::format_duration;
+use crate::status_format::format_duration;
 
 use crate::api;
 use crate::commands::resets;
@@ -45,7 +45,7 @@ struct RateLimitedAccount {
     plan: String,
     credits: Option<api::Credits>,
     error_msg: String,
-    pace: Option<codexctl::status_pace::Pace>,
+    pace: Option<crate::status_pace::Pace>,
 }
 
 struct LimitStatus {
@@ -135,7 +135,7 @@ struct UsageBasedAccount {
     is_active: bool,
     is_error: bool,
     error_msg: String,
-    pace: Option<codexctl::status_pace::Pace>,
+    pace: Option<crate::status_pace::Pace>,
 }
 
 impl RateLimitedAccount {
@@ -178,7 +178,7 @@ impl RateLimitedAccount {
             .collect(),
             credits: usage.credits.clone(),
             error_msg: String::new(),
-            pace: codexctl::status_pace::Pace::from_usage(usage, chrono::Utc::now().timestamp()),
+            pace: crate::status_pace::Pace::from_usage(usage, chrono::Utc::now().timestamp()),
         }
     }
 
@@ -221,7 +221,7 @@ impl UsageBasedAccount {
             is_active,
             is_error: false,
             error_msg: String::new(),
-            pace: codexctl::status_pace::Pace::from_usage(usage, chrono::Utc::now().timestamp()),
+            pace: crate::status_pace::Pace::from_usage(usage, chrono::Utc::now().timestamp()),
         }
     }
 
@@ -276,7 +276,7 @@ fn run_watch(filter: Filter, interval_secs: u64) -> Result<()> {
 
 fn run_once(filter: Filter, json: bool) -> Result<()> {
     #[cfg(feature = "central-prototype")]
-    if codexctl::central::remote::show(
+    if crate::central::remote::show(
         true,
         match filter {
             Filter::All => None,
@@ -303,7 +303,7 @@ fn run_once(filter: Filter, json: bool) -> Result<()> {
         })
         .collect();
     if json {
-        return codexctl::status_json::print(&accounts);
+        return crate::status_json::print(&accounts);
     }
 
     if no_profiles {
@@ -410,7 +410,7 @@ pub fn run_focused(focused_alias: &str) -> Result<()> {
 struct StatusSnapshot {
     rate_limited: Vec<RateLimitedAccount>,
     usage_based: Vec<UsageBasedAccount>,
-    accounts: Vec<codexctl::status_json::AccountStatus>,
+    accounts: Vec<crate::status_json::AccountStatus>,
     fetched_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -634,46 +634,53 @@ fn print_usage_based_table(title: &str, accounts: &[&UsageBasedAccount]) -> bool
     true
 }
 
+struct UsageBasedColumns {
+    label: bool,
+    pace: bool,
+}
+
+impl UsageBasedColumns {
+    fn for_accounts(accounts: &[&UsageBasedAccount]) -> Self {
+        Self {
+            label: accounts.iter().any(|account| account.label.is_some()),
+            pace: accounts
+                .iter()
+                .any(|account| !account.is_error && account.pace.is_some()),
+        }
+    }
+
+    fn headers(&self) -> Vec<&'static str> {
+        let mut headers = vec!["Account"];
+        if self.label {
+            headers.push("Label");
+        }
+        headers.extend(["Credit balance", "Seat", "Credits", "Spend", "Token"]);
+        if self.pace {
+            headers.push("Pace");
+        }
+        headers
+    }
+}
+
 fn usage_based_table(accounts: &[&UsageBasedAccount]) -> Table {
     let mut table = Table::new();
     table.load_preset(UTF8_FULL_CONDENSED);
-    let headers = usage_based_headers(accounts);
-    let labeled = headers.get(1).is_some_and(|header| header == "Label");
-    let pace = headers.iter().any(|header| header == "Pace");
-    table.set_header(headers);
+    let columns = UsageBasedColumns::for_accounts(accounts);
+    table.set_header(columns.headers());
     for account in accounts {
-        table.add_row(render_usage_based_row(account, labeled, pace));
+        table.add_row(render_usage_based_row(account, columns.label, columns.pace));
     }
     table
 }
 
-fn usage_based_headers(accounts: &[&UsageBasedAccount]) -> Vec<String> {
-    let mut headers = vec!["Account".to_string()];
-    if accounts.iter().any(|account| account.label.is_some()) {
-        headers.push("Label".to_string());
-    }
-    headers.extend(
-        ["Credit balance", "Seat", "Credits", "Spend", "Token"]
-            .into_iter()
-            .map(str::to_string),
-    );
-    if accounts
-        .iter()
-        .any(|account| !account.is_error && account.pace.is_some())
-    {
-        headers.push("Pace".into());
-    }
-    headers
-}
-
-fn fleet_pace_table(accounts: &[codexctl::status_json::AccountStatus]) -> Option<Table> {
-    let points = codexctl::status_pace::fleet_points(accounts.iter().map(|row| row.pace_points))?;
+fn fleet_pace_table(accounts: &[crate::status_json::AccountStatus]) -> Option<Table> {
+    let points = crate::status_pace::fleet_points(accounts.iter().map(|row| row.pace_points))?;
     let mut table = Table::new();
     table.load_preset(UTF8_FULL_CONDENSED);
     table.set_header(["Summary", "Pace"]);
     table.add_row([
         Cell::new("Fleet"),
-        codexctl::status_format::pace_cell(Some(points)),
+        crate::status_format::pace_cell(Some(points)),
     ]);
     Some(table)
 }
@@ -688,8 +695,20 @@ fn label_cell(label: Option<&str>) -> Cell {
     }
 }
 
-fn is_usage_based_plan(plan: &str) -> bool {
-    plan.contains("usage_based")
+struct FetchedProfile {
+    alias: String,
+    label: Option<String>,
+    plan_from_meta: Option<String>,
+    is_active: bool,
+    auth: Result<api::AuthJson>,
+    usage: Option<Result<api::RateLimitResponse>>,
+}
+
+struct SplitAccounts {
+    rate_limited: Vec<RateLimitedAccount>,
+    usage_based: Vec<UsageBasedAccount>,
+    ub_needing_settings: Vec<(usize, String, String)>,
+    rl_needing_credits: Vec<(usize, String, Option<String>)>,
 }
 
 async fn fetch_and_split(
@@ -698,8 +717,38 @@ async fn fetch_and_split(
     paths: &config::Paths,
 ) -> Result<StatusSnapshot> {
     let client = api::http_client()?;
+    let fetched = fetch_profile_usages(&client, profiles, active.as_deref(), paths).await;
+    let mut accounts = build_json_accounts(&fetched, profiles);
+    let mut split = split_table_accounts(&fetched);
+    populate_seat_limits(&client, &split.ub_needing_settings, &mut split.usage_based).await;
+    populate_reset_credit_expiries(&client, &split.rl_needing_credits, &mut split.rate_limited)
+        .await;
 
-    // Phase 1: fetch wham/usage for all accounts in parallel
+    let expiry_by_alias: HashMap<&str, Option<i64>> = split
+        .rate_limited
+        .iter()
+        .map(|row| (row.alias.as_str(), row.reset_credit_expiry))
+        .collect();
+    for account in &mut accounts {
+        if let Some(&expiry) = expiry_by_alias.get(account.alias.as_str()) {
+            account.resets_next_expiry = crate::status_json::timestamp(expiry);
+        }
+    }
+
+    Ok(StatusSnapshot {
+        rate_limited: split.rate_limited,
+        usage_based: split.usage_based,
+        accounts,
+        fetched_at: chrono::Utc::now(),
+    })
+}
+
+async fn fetch_profile_usages(
+    client: &reqwest::Client,
+    profiles: &[profile::Profile],
+    active: Option<&str>,
+    paths: &config::Paths,
+) -> Vec<FetchedProfile> {
     let futures: Vec<_> = profiles
         .iter()
         .map(|p| {
@@ -708,175 +757,169 @@ async fn fetch_and_split(
             let label = p.meta.label.clone();
             let meta = p.meta.clone();
             let plan_from_meta = p.meta.plan.clone();
-            let is_active = active.as_deref() == Some(&p.meta.alias);
-            let auth_path = profile::auth_json_path_for_profile_from(paths, p, active.as_deref());
+            let is_active = active == Some(p.meta.alias.as_str());
+            let auth_path = profile::auth_json_path_for_profile_from(paths, p, active);
             let auth = api::read_auth_json(&auth_path);
 
             async move {
-                let usage_result = match &auth {
+                let usage = match &auth {
                     Ok(a) => Some(
                         api::fetch_usage_async(&client, &a.access_token, a.account_id.as_deref())
                             .await,
                     ),
                     Err(_) => None,
                 };
-                codexctl::statusline::record_local(
+                crate::statusline::record_local(
                     paths,
                     &meta,
-                    usage_result.as_ref().and_then(|r| r.as_ref().ok()),
+                    usage.as_ref().and_then(|r| r.as_ref().ok()),
                 );
-                (alias, label, plan_from_meta, is_active, auth, usage_result)
+                FetchedProfile {
+                    alias,
+                    label,
+                    plan_from_meta,
+                    is_active,
+                    auth,
+                    usage,
+                }
             }
         })
         .collect();
 
-    let results = futures::future::join_all(futures).await;
+    futures::future::join_all(futures).await
+}
 
-    let mut accounts: Vec<codexctl::status_json::AccountStatus> = results
+fn build_json_accounts(
+    fetched: &[FetchedProfile],
+    profiles: &[profile::Profile],
+) -> Vec<crate::status_json::AccountStatus> {
+    fetched
         .iter()
         .zip(profiles)
-        .map(|(result, profile)| {
-            let (_, _, _, is_active, auth, usage) = result;
-            let mut row = codexctl::status_json::AccountStatus::local(&profile.meta, *is_active);
-            match (auth, usage) {
+        .map(|(entry, profile)| {
+            let mut row = crate::status_json::AccountStatus::local(&profile.meta, entry.is_active);
+            match (&entry.auth, &entry.usage) {
                 (Ok(_), Some(Ok(usage))) => {
                     row.set_usage(usage);
                     row.resets_banked = Some(usage.reset_credits_available());
                     row.resets_redeemable = Some(usage.reset_credits_applicable());
                 }
                 (Ok(auth), Some(Err(error))) => {
-                    row.error = Some(
-                        if error.to_string().contains("expired") {
-                            auth_failure_label(&auth.access_token)
-                        } else {
-                            "error"
-                        }
-                        .into(),
-                    );
+                    row.error = Some(usage_error_label(error, &auth.access_token).into());
                 }
                 _ => row.error = Some("bad auth.json".into()),
             }
             if row.error.is_some() {
-                row.state = codexctl::status_json::State::Unavailable;
+                row.state = crate::status_json::State::Unavailable;
             }
             row
         })
-        .collect();
+        .collect()
+}
 
-    // Phase 2: classify and build account structs
+fn usage_error_label(error: &anyhow::Error, access_token: &str) -> &'static str {
+    if error.is::<api::AuthExpired>() {
+        auth_failure_label(access_token)
+    } else {
+        "error"
+    }
+}
+
+fn push_error_row(
+    entry: &FetchedProfile,
+    token_expiry: Option<i64>,
+    error_msg: &str,
+    rate_limited: &mut Vec<RateLimitedAccount>,
+    usage_based: &mut Vec<UsageBasedAccount>,
+) {
+    if entry
+        .plan_from_meta
+        .as_deref()
+        .is_some_and(api::is_usage_based_plan)
+    {
+        usage_based.push(UsageBasedAccount {
+            alias: entry.alias.clone(),
+            label: entry.label.clone(),
+            credit_balance: None,
+            seat_limit_cents: None,
+            credits_status: CreditsStatus::None,
+            spend_control_reached: false,
+            token_expiry,
+            is_active: entry.is_active,
+            is_error: true,
+            error_msg: error_msg.to_string(),
+            pace: None,
+        });
+    } else {
+        rate_limited.push(RateLimitedAccount {
+            alias: entry.alias.clone(),
+            label: entry.label.clone(),
+            limits: vec![LimitStatus::unavailable()],
+            token_expiry,
+            reset_credits: 0,
+            reset_credits_applicable: 0,
+            reset_credit_expiry: None,
+            is_active: entry.is_active,
+            is_error: true,
+            billing_unknown: false,
+            plan: String::new(),
+            credits: None,
+            pace: None,
+            error_msg: error_msg.to_string(),
+        });
+    }
+}
+
+fn split_table_accounts(fetched: &[FetchedProfile]) -> SplitAccounts {
     let mut rate_limited = Vec::new();
     let mut usage_based = Vec::new();
-    let mut ub_needing_settings: Vec<(usize, String, String)> = Vec::new();
+    let mut ub_needing_settings = Vec::new();
     // Only accounts that actually hold banked resets need their credit listing
     // read, so the common case stays at one request per profile.
-    let mut rl_needing_credits: Vec<(usize, String, Option<String>)> = Vec::new();
+    let mut rl_needing_credits = Vec::new();
 
-    for (alias, label, plan_from_meta, is_active, auth, usage_result) in &results {
-        let account_id = auth.as_ref().ok().and_then(|a| a.account_id.clone());
-        let auth = match auth {
-            Ok(a) => a,
-            Err(_) => {
-                let is_ub = plan_from_meta.as_deref().is_some_and(is_usage_based_plan);
-                if is_ub {
-                    usage_based.push(UsageBasedAccount {
-                        alias: alias.clone(),
-                        label: label.clone(),
-                        credit_balance: None,
-                        seat_limit_cents: None,
-                        credits_status: CreditsStatus::None,
-                        spend_control_reached: false,
-                        token_expiry: None,
-                        is_active: *is_active,
-                        is_error: true,
-                        error_msg: "bad auth.json".to_string(),
-                        pace: None,
-                    });
-                } else {
-                    rate_limited.push(RateLimitedAccount {
-                        alias: alias.clone(),
-                        label: label.clone(),
-                        limits: vec![LimitStatus::unavailable()],
-                        token_expiry: None,
-                        reset_credits: 0,
-                        reset_credits_applicable: 0,
-                        reset_credit_expiry: None,
-                        is_active: *is_active,
-                        is_error: true,
-                        billing_unknown: false,
-                        plan: String::new(),
-                        credits: None,
-                        pace: None,
-                        error_msg: "bad auth.json".to_string(),
-                    });
-                }
-                continue;
-            }
+    for entry in fetched {
+        let Ok(auth) = &entry.auth else {
+            push_error_row(
+                entry,
+                None,
+                "bad auth.json",
+                &mut rate_limited,
+                &mut usage_based,
+            );
+            continue;
         };
-
+        let account_id = auth.account_id.clone();
         let token_expiry = api::token_expiry(&auth.access_token);
-
-        let usage = match usage_result {
+        let usage = match &entry.usage {
             Some(Ok(u)) => u,
             Some(Err(e)) => {
-                let msg = if e.to_string().contains("expired") {
-                    auth_failure_label(&auth.access_token)
-                } else {
-                    "error"
-                };
-                let is_ub = plan_from_meta.as_deref().is_some_and(is_usage_based_plan);
-                if is_ub {
-                    usage_based.push(UsageBasedAccount {
-                        alias: alias.clone(),
-                        label: label.clone(),
-                        credit_balance: None,
-                        seat_limit_cents: None,
-                        credits_status: CreditsStatus::None,
-                        spend_control_reached: false,
-                        token_expiry,
-                        is_active: *is_active,
-                        is_error: true,
-                        error_msg: msg.to_string(),
-                        pace: None,
-                    });
-                } else {
-                    rate_limited.push(RateLimitedAccount {
-                        alias: alias.clone(),
-                        label: label.clone(),
-                        limits: vec![LimitStatus::unavailable()],
-                        token_expiry,
-                        reset_credits: 0,
-                        reset_credits_applicable: 0,
-                        reset_credit_expiry: None,
-                        is_active: *is_active,
-                        is_error: true,
-                        billing_unknown: false,
-                        plan: String::new(),
-                        credits: None,
-                        pace: None,
-                        error_msg: msg.to_string(),
-                    });
-                }
+                let msg = usage_error_label(e, &auth.access_token);
+                push_error_row(
+                    entry,
+                    token_expiry,
+                    msg,
+                    &mut rate_limited,
+                    &mut usage_based,
+                );
                 continue;
             }
             None => continue,
         };
 
         if let Some(plan) = &usage.plan_type {
-            let _ = profile::update_meta_plan(alias, plan);
+            let _ = profile::update_meta_plan(&entry.alias, plan);
         }
 
-        let billing_class = usage.billing_class();
-
-        if billing_class == api::BillingClass::UsageBased {
+        if usage.billing_class() == api::BillingClass::UsageBased {
             let idx = usage_based.len();
             usage_based.push(UsageBasedAccount::from_usage(
-                alias.clone(),
-                label.clone(),
-                *is_active,
+                entry.alias.clone(),
+                entry.label.clone(),
+                entry.is_active,
                 token_expiry,
                 usage,
             ));
-
             if let Some(account_id) =
                 account_id.or_else(|| api::extract_account_id(&auth.access_token))
             {
@@ -885,22 +928,33 @@ async fn fetch_and_split(
         } else {
             let idx = rate_limited.len();
             rate_limited.push(RateLimitedAccount::from_usage(
-                alias.clone(),
-                label.clone(),
-                *is_active,
+                entry.alias.clone(),
+                entry.label.clone(),
+                entry.is_active,
                 token_expiry,
                 usage,
             ));
-
             if usage.reset_credits_available() > 0 {
-                rl_needing_credits.push((idx, auth.access_token.clone(), account_id.clone()));
+                rl_needing_credits.push((idx, auth.access_token.clone(), account_id));
             }
         }
     }
 
-    // Phase 3: fetch seat limits for usage-based accounts (deduplicate by account_id)
+    SplitAccounts {
+        rate_limited,
+        usage_based,
+        ub_needing_settings,
+        rl_needing_credits,
+    }
+}
+
+async fn populate_seat_limits(
+    client: &reqwest::Client,
+    ub_needing_settings: &[(usize, String, String)],
+    usage_based: &mut [UsageBasedAccount],
+) {
     let mut unique_account_ids: HashMap<String, (String, String)> = HashMap::new();
-    for (_, token, account_id) in &ub_needing_settings {
+    for (_, token, account_id) in ub_needing_settings {
         unique_account_ids
             .entry(account_id.clone())
             .or_insert_with(|| (token.clone(), account_id.clone()));
@@ -919,9 +973,8 @@ async fn fetch_and_split(
         })
         .collect();
 
-    let settings_results = futures::future::join_all(settings_futures).await;
     let mut settings_map: HashMap<String, u64> = HashMap::new();
-    for (account_id, result) in settings_results {
+    for (account_id, result) in futures::future::join_all(settings_futures).await {
         if let Ok(settings) = result
             && let Some(limits) = settings.seat_type_credit_limits
             && let Some(ub_limits) = limits.usage_based
@@ -931,15 +984,18 @@ async fn fetch_and_split(
         }
     }
 
-    for (idx, _, account_id) in &ub_needing_settings {
+    for (idx, _, account_id) in ub_needing_settings {
         if let Some(limit) = settings_map.get(account_id) {
             usage_based[*idx].seat_limit_cents = Some(*limit);
         }
     }
+}
 
-    // Phase 4: read banked-reset expiries. The usage response carries the
-    // counts but not when each credit lapses, and a credit that lapses unspent
-    // is simply lost — which is the part worth showing.
+async fn populate_reset_credit_expiries(
+    client: &reqwest::Client,
+    rl_needing_credits: &[(usize, String, Option<String>)],
+    rate_limited: &mut [RateLimitedAccount],
+) {
     let credit_futures: Vec<_> = rl_needing_credits
         .iter()
         .map(|(idx, token, account_id)| {
@@ -964,20 +1020,6 @@ async fn fetch_and_split(
                 .min();
         }
     }
-
-    for account in &mut accounts {
-        if let Some(rate_limited) = rate_limited.iter().find(|row| row.alias == account.alias) {
-            account.resets_next_expiry =
-                codexctl::status_json::timestamp(rate_limited.reset_credit_expiry);
-        }
-    }
-
-    Ok(StatusSnapshot {
-        rate_limited,
-        usage_based,
-        accounts,
-        fetched_at: chrono::Utc::now(),
-    })
 }
 
 fn rate_limit_statuses(usage: &api::RateLimitResponse) -> Vec<LimitStatus> {
@@ -1098,7 +1140,7 @@ fn render_rate_limited_row(account: &RateLimitedAccount, columns: &RateLimitColu
         row.push(resets_cell(account));
     }
     if columns.pace {
-        row.push(codexctl::status_format::pace_cell(
+        row.push(crate::status_format::pace_cell(
             account.pace.map(|pace| pace.points),
         ));
     }
@@ -1117,7 +1159,7 @@ fn render_rate_limited_row(account: &RateLimitedAccount, columns: &RateLimitColu
 }
 
 fn credits_cell(credits: Option<&api::Credits>) -> Cell {
-    Cell::new(codexctl::status_json::format_credits(credits))
+    Cell::new(crate::status_json::format_credits(credits))
 }
 
 /// The "Resets" column: banked rate-limit resets, and how many of them can be
@@ -1168,7 +1210,7 @@ fn render_usage_based_row(s: &UsageBasedAccount, labeled: bool, pace: bool) -> V
     let balance_str = s
         .credit_balance
         .as_deref()
-        .map(codexctl::status_format::format_credit_balance)
+        .map(crate::status_format::format_credit_balance)
         .unwrap_or_else(|| "-".to_string());
 
     let seat_limit_str = s
@@ -1197,7 +1239,7 @@ fn render_usage_based_row(s: &UsageBasedAccount, labeled: bool, pace: bool) -> V
         token_cell(s.token_expiry, false, &s.error_msg),
     ]);
     if pace {
-        row.push(codexctl::status_format::pace_cell(
+        row.push(crate::status_format::pace_cell(
             s.pace.map(|pace| pace.points),
         ));
     }
@@ -1248,7 +1290,7 @@ fn display_alias(alias: &str, is_active: bool) -> String {
 }
 
 fn format_window_reset(window: Option<&api::RateLimitWindow>) -> String {
-    codexctl::status_format::format_window_reset(
+    crate::status_format::format_window_reset(
         window.and_then(api::RateLimitWindow::reset_timestamp),
     )
 }
@@ -1377,7 +1419,7 @@ mod tests {
             .iter()
             .map(|account| {
                 let mut row =
-                    codexctl::status_json::AccountStatus::local(&profile::Meta::default(), false);
+                    crate::status_json::AccountStatus::local(&profile::Meta::default(), false);
                 row.pace_points = account.pace.map(|pace| pace.points);
                 row
             })
@@ -1605,7 +1647,7 @@ mod tests {
             "53,306.16 credits available"
         );
         let mut json_row =
-            codexctl::status_json::AccountStatus::local(&profile::Meta::default(), false);
+            crate::status_json::AccountStatus::local(&profile::Meta::default(), false);
         json_row.set_usage(&usage);
         assert_eq!(
             serde_json::to_value(json_row).unwrap()["credits"]["balance"],
@@ -1657,7 +1699,7 @@ mod tests {
             assert!(!cell.chars().any(char::is_control));
             assert!(cell.chars().count() <= 100);
             let mut json_row =
-                codexctl::status_json::AccountStatus::local(&profile::Meta::default(), false);
+                crate::status_json::AccountStatus::local(&profile::Meta::default(), false);
             json_row.set_usage(&usage);
             assert_eq!(
                 serde_json::to_value(json_row).unwrap()["credits"]["balance"],
@@ -1735,10 +1777,14 @@ mod tests {
     #[test]
     fn usage_based_table_gains_a_label_column_only_when_labels_exist() {
         let bare = usage_based_account(None);
-        assert!(!usage_based_headers(&[&bare]).contains(&"Label".to_string()));
+        assert!(
+            !UsageBasedColumns::for_accounts(&[&bare])
+                .headers()
+                .contains(&"Label")
+        );
 
         let labeled = usage_based_account(Some("team"));
-        let headers = usage_based_headers(&[&labeled]);
+        let headers = UsageBasedColumns::for_accounts(&[&labeled]).headers();
 
         assert_eq!(headers[1], "Label");
         assert_eq!(
@@ -2198,7 +2244,10 @@ mod tests {
         assert_eq!(row.len(), 6);
         assert_eq!(row[1].content(), "10.00 credits");
         assert_eq!(row[2].content(), "$20");
-        assert_eq!(usage_based_headers(&[&account])[1], "Credit balance");
+        assert_eq!(
+            UsageBasedColumns::for_accounts(&[&account]).headers()[1],
+            "Credit balance"
+        );
     }
 
     #[test]
@@ -2214,13 +2263,12 @@ mod tests {
         let account = UsageBasedAccount::from_usage("metered".into(), None, false, None, &usage);
         let table = usage_based_table(&[&account]);
         assert!(table.to_string().contains("Pace") && table.to_string().contains("+28 ahead"));
-        let mut known =
-            codexctl::status_json::AccountStatus::local(&profile::Meta::default(), false);
+        let mut known = crate::status_json::AccountStatus::local(&profile::Meta::default(), false);
         known.set_usage(&usage);
         let mut subscription =
-            codexctl::status_json::AccountStatus::local(&profile::Meta::default(), false);
+            crate::status_json::AccountStatus::local(&profile::Meta::default(), false);
         subscription.pace_points = Some(12.0);
-        let missing = codexctl::status_json::AccountStatus::local(&profile::Meta::default(), false);
+        let missing = crate::status_json::AccountStatus::local(&profile::Meta::default(), false);
         let table = fleet_pace_table(&[subscription, known, missing]).unwrap();
         assert!(table.to_string().contains("Fleet") && table.to_string().contains("+20 ahead"));
         assert!(

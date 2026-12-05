@@ -1,0 +1,611 @@
+//! Refresh owner state, token request/response protocol types, and billing
+//! classification shared by the account server and legacy prototype.
+
+use super::{
+    rpc::Rpc,
+    vault::{self, Vault},
+};
+use crate::{api, store};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    sync::OnceLock,
+    time::Instant,
+};
+
+#[derive(Deserialize, Serialize, Default, Clone)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TokenRequest {
+    pub previous_revision: Option<String>,
+    pub account_id: Option<String>,
+    #[serde(default)]
+    pub billing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    /// The grant a borrowed connection was selected with (ADR 0004).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loan_id: Option<String>,
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    pub access_token: String,
+    pub chatgpt_account_id: String,
+    pub chatgpt_plan_type: Option<String>,
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing_class: Option<api::BillingClass>,
+    #[serde(default)]
+    pub native_routing_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statusline_usage: Option<crate::statusline::Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl TokenResponse {
+    pub fn login(&self) -> Value {
+        json!({"type":"chatgptAuthTokens","accessToken":self.access_token,"chatgptAccountId":self.chatgpt_account_id,"chatgptPlanType":self.chatgpt_plan_type})
+    }
+    pub fn refresh(&self) -> Value {
+        json!({"accessToken":self.access_token,"chatgptAccountId":self.chatgpt_account_id,"chatgptPlanType":self.chatgpt_plan_type})
+    }
+}
+
+pub(super) fn supported_native_routing(account: &Value) -> Option<&str> {
+    if account.pointer("/account/type").and_then(Value::as_str) != Some("chatgpt")
+        || account
+            .pointer("/workspaceRouting/backendOrigin")
+            .and_then(Value::as_str)
+            != Some("https://chatgpt.com")
+        || account
+            .pointer("/workspaceRouting/accountRoutingOverride")
+            .and_then(Value::as_str)
+            != Some("NO_CONSTRAINT")
+    {
+        return None;
+    }
+    account
+        .pointer("/workspaceRouting/chatgptAccountId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+pub(super) enum TokenFailure {
+    AccountMismatch,
+    RefreshDisabled,
+    UnsupportedRouting,
+    Unavailable(anyhow::Error),
+    Retryable(anyhow::Error),
+}
+
+#[cfg(debug_assertions)]
+fn injected_retry_clock() -> Option<u64> {
+    let path = std::env::var("CENTRAL_TEST_RETRY_CLOCK").ok()?;
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+pub(super) fn retry_clock_now() -> u64 {
+    // Integration tests run the debug binary; release builds cannot read this hook.
+    #[cfg(debug_assertions)]
+    if let Some(milliseconds) = injected_retry_clock() {
+        return milliseconds;
+    }
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+impl From<anyhow::Error> for TokenFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Unavailable(error)
+    }
+}
+
+pub(super) struct RefreshOwner {
+    pub(super) vault: Vault,
+    pub(super) rpc: Option<Rpc>,
+    pub(super) home: PathBuf,
+    pub(super) state: PathBuf,
+    pub(super) key: PathBuf,
+    pub(super) available: bool,
+    pub(super) retryable_unavailable: bool,
+    pub(super) retry_requires_billing: bool,
+    pub(super) retry_started: Option<u64>,
+    pub(super) retry_failures: u8,
+    pub(super) recovery_generation: u64,
+    /// Last observed or successfully published shared revision, excluding local journals.
+    pub(super) shared_revision: Option<i64>,
+    pub(super) routing_refused: bool,
+    pub(super) refresh_enabled: bool,
+    pub(super) limits: Option<Value>,
+    pub(super) limits_observed: Option<(std::time::Instant, String)>,
+    /// Native routing proof is usable only for exactly this retained auth revision.
+    pub(super) routing_revision: Option<String>,
+    pub(super) routing_observed: bool,
+    pub(super) verification_input: Option<Value>,
+    pub(super) import_settling: bool,
+    #[cfg(test)]
+    pub(super) retry_clock: Option<std::sync::Arc<dyn Fn() -> u64 + Send + Sync>>,
+}
+
+impl RefreshOwner {
+    // Shared refresh paths persist this baseline before native work. A later
+    // unpublished snapshot must not hide a completed renewal after restart.
+    pub(super) fn persist_shared_revision(&mut self, revision: i64) -> Result<()> {
+        store::atomic_write(
+            &self.state.join("shared-revision.json"),
+            &serde_json::to_vec(&revision)?,
+        )?;
+        self.shared_revision = Some(revision);
+        Ok(())
+    }
+
+    pub(super) fn read_shared_revision(state: &Path) -> Result<Option<i64>> {
+        let path = state.join("shared-revision.json");
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_slice(&vault::private_read(&path)?)?))
+    }
+
+    pub(super) fn retry_clock_now(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = self.retry_clock.as_ref() {
+            return clock();
+        }
+        retry_clock_now()
+    }
+
+    pub(super) fn rotation_clock_now(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(clock) = self.retry_clock.as_ref() {
+            return clock();
+        }
+        #[cfg(debug_assertions)]
+        if let Some(milliseconds) = injected_retry_clock() {
+            return milliseconds;
+        }
+        chrono::Utc::now().timestamp_millis().max(0) as u64
+    }
+
+    pub(super) fn retry_cooldown_active(&self) -> bool {
+        if self.retry_failures >= 3 {
+            return true;
+        }
+        let backoff = match self.retry_failures {
+            0 => 60_000,
+            1 => 300_000,
+            _ => 900_000,
+        };
+        self.retry_started
+            .is_some_and(|started| self.retry_clock_now().saturating_sub(started) < backoff)
+    }
+
+    pub(super) fn on_demand_retry_after(&self) -> Option<u64> {
+        let started = self.retry_started?;
+        let backoff = (5_000u64 << self.retry_failures.min(4)).min(60_000);
+        let remaining = backoff.saturating_sub(self.retry_clock_now().saturating_sub(started));
+        (remaining > 0).then(|| remaining.div_ceil(1000))
+    }
+
+    pub(super) fn on_demand_cooldown_active(&self) -> bool {
+        self.on_demand_retry_after().is_some()
+    }
+
+    pub(super) fn selectable(&self) -> bool {
+        self.available && !self.routing_refused
+    }
+
+    pub(super) fn fence(&mut self, retryable: bool) {
+        self.recovery_generation = self.recovery_generation.wrapping_add(1);
+        self.available = false;
+        self.retryable_unavailable = retryable && self.vault.verified;
+        if !retryable {
+            self.retry_started = None;
+        }
+    }
+
+    pub(super) fn validate_owned_auth(&self, auth: &Value) -> Result<()> {
+        validate_owned_identity(&self.vault.auth, auth)
+    }
+
+    pub(super) fn validate_account_id(&self, requested: Option<&str>) -> Result<(), TokenFailure> {
+        let Some(requested) = requested else {
+            return Ok(());
+        };
+        let current = vault::account(&self.vault.auth).map_err(TokenFailure::Unavailable)?;
+        if requested != current {
+            return Err(TokenFailure::AccountMismatch);
+        }
+        Ok(())
+    }
+
+    pub(super) fn reconcile_journal(&mut self) -> Result<()> {
+        let journal: Value =
+            serde_json::from_slice(&vault::private_read(&self.home.join("auth.json"))?)?;
+        self.validate_owned_auth(&journal)?;
+        if journal == self.vault.auth {
+            return Ok(());
+        }
+        // A confirmed unchanged rejection permits a replacement grant. The journal
+        // is written before its vault, so a crash here must retain that replacement.
+        if !self.vault.verified && self.vault.import_rejected {
+            return Ok(());
+        }
+        let saved = vault::token(&self.vault.auth)?;
+        let retained = vault::token(&journal)?;
+        let order = api::token_issued_at(saved)
+            .zip(api::token_issued_at(retained))
+            .or_else(|| api::token_expiry(saved).zip(api::token_expiry(retained)));
+        match order {
+            Some((old, new)) if new > old => {}
+            Some((old, new)) if new < old => store::atomic_write(
+                &self.home.join("auth.json"),
+                &serde_json::to_vec(&self.vault.auth)?,
+            )?,
+            _ => {
+                bail!("cannot order retained and encrypted credentials; reconcile before recovery")
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn snapshot(&mut self) -> Result<TokenResponse> {
+        if self.rpc.is_none() {
+            self.reconcile_journal()?;
+        }
+        let auth: Value = serde_json::from_slice(&vault::private_read(
+            &self.home.as_path().join("auth.json"),
+        )?)?;
+        self.validate_owned_auth(&auth)?;
+        // A journal snapshot preserves credentials, not import eligibility.
+        // Only a completed import or replacement verification grants eligibility.
+        if !self.vault.verified {
+            if let Some(rpc) = self.rpc.as_ref() {
+                self.vault.import_rejected =
+                    rpc.rejected_login() && self.verification_input.as_ref() == Some(&auth);
+            } else if self.vault.auth != auth {
+                self.vault.import_rejected = false;
+            }
+        }
+        let rotated = vault::credentials_changed(&self.vault.auth, &auth);
+        self.vault.auth = auth;
+        if rotated {
+            self.vault.last_rotation_ms = Some(self.rotation_clock_now());
+        }
+        vault::save(&self.state, &self.key, &self.vault)?;
+        let access_token = vault::token(&self.vault.auth)?.to_owned();
+        Ok(TokenResponse {
+            user_id: None,
+            chatgpt_account_id: vault::account(&self.vault.auth)?,
+            chatgpt_plan_type: api::token_identity(&access_token).and_then(|i| i.plan),
+            revision: vault::digest(&serde_json::to_vec(&self.vault.auth)?),
+            access_token,
+            billing_class: None,
+            native_routing_supported: false,
+            statusline_usage: None,
+            label: self.vault.label.clone(),
+        })
+    }
+}
+
+pub(super) fn validate_owned_identity(original_auth: &Value, auth: &Value) -> Result<()> {
+    vault::validate_auth(auth)?;
+    if vault::account(auth)? != vault::account(original_auth)?
+        || api::token_subject(vault::token(auth)?)
+            != api::token_subject(vault::token(original_auth)?)
+    {
+        bail!("central credential owner changed identity");
+    }
+    let original =
+        api::token_identity(vault::token(original_auth)?).context("missing original identity")?;
+    let updated = api::token_identity(vault::token(auth)?).context("missing updated identity")?;
+    if original.user_id.is_some() && original.user_id != updated.user_id {
+        bail!("central credential owner changed login identity");
+    }
+    Ok(())
+}
+
+pub(super) fn usage(response: &Value) -> Result<api::RateLimitResponse> {
+    let limits = &response["rateLimits"];
+    let window = |name: &str| {
+        let window = &limits[name];
+        window.get("usedPercent").and_then(Value::as_f64).map(|used| {
+            json!({"used_percent": used, "window_minutes": window.get("windowDurationMins"), "resets_at": window.get("resetsAt")})
+        })
+    };
+    let credits = limits.get("credits").filter(|c| !c.is_null()).map(|c| {
+        json!({"has_credits": c.get("hasCredits"), "unlimited": c.get("unlimited"), "overage_limit_reached": c.get("overageLimitReached").and_then(Value::as_bool).unwrap_or(false), "balance": c.get("balance")})
+    });
+    // Current Codex exposes this as a flat optional boolean. A present but
+    // unavailable or invalid value must not reuse legacy closed-cap evidence.
+    let spend = match limits.get("spendControlReached") {
+        Some(reached) => reached.as_bool().map(|reached| json!({"reached": reached})),
+        None => limits
+            .get("spendControl")
+            .or_else(|| limits.get("spend_control"))
+            .map(|s| json!({"reached":s.get("reached")})),
+    };
+    let usage = json!({
+        "spend_control":spend,
+        "plan_type":limits.get("planType"),
+        "rate_limit":{
+            "primary":window("primary"),
+            "secondary":window("secondary"),
+            "allowed":limits.get("allowed").and_then(Value::as_bool),
+            "limit_reached":limits.get("limitReached").and_then(Value::as_bool)
+        },
+        "credits":credits
+    });
+    let mut usage = serde_json::from_value::<api::RateLimitResponse>(usage)?;
+    // The native response carries only the primary and secondary windows.
+    usage.windows_partial = true;
+    Ok(usage)
+}
+
+pub(super) fn billing_class(response: &Value) -> api::BillingClass {
+    usage(response).map_or(api::BillingClass::Unknown, |u| {
+        // Keep malformed protocol windows from disappearing during conversion.
+        let headroom = ["primary", "secondary"].into_iter().all(|name| {
+            let window = &response["rateLimits"][name];
+            window.is_null()
+                || window["usedPercent"]
+                    .as_f64()
+                    .is_some_and(|used| (0.0..100.0).contains(&used))
+        }) || u.rate_limit.as_ref().is_some_and(|r| {
+            let raw_windows_valid = ["primary", "secondary"].into_iter().all(|name| {
+                let window = &response["rateLimits"][name];
+                window.is_null()
+                    || window["usedPercent"]
+                        .as_f64()
+                        .is_some_and(|used| used.is_finite() && (0.0..=100.0).contains(&used))
+            });
+            r.allowed == Some(true)
+                && r.limit_reached == Some(false)
+                && raw_windows_valid
+                && r.windows().all(|(_, w)| {
+                    w.used_percent.is_finite() && (0.0..=100.0).contains(&w.used_percent)
+                })
+        });
+        if u.billing_class() == api::BillingClass::RateLimited && !headroom {
+            api::BillingClass::Unknown
+        } else {
+            usage_billing_class(&u)
+        }
+    })
+}
+
+pub(super) fn usage_billing_class(u: &api::RateLimitResponse) -> api::BillingClass {
+    let class = u.billing_class();
+    let headroom = u.rate_limit.as_ref().is_none_or(|limits| {
+        limits
+            .windows()
+            .all(|(_, w)| (0.0..100.0).contains(&w.used_percent))
+    }) || u.rate_limit.as_ref().is_some_and(|r| {
+        r.allowed == Some(true)
+            && r.limit_reached == Some(false)
+            && r.windows()
+                .all(|(_, w)| w.used_percent.is_finite() && (0.0..=100.0).contains(&w.used_percent))
+    });
+    if class == api::BillingClass::RateLimited && !headroom {
+        return api::BillingClass::Unknown;
+    }
+    let personal_subscription = matches!(
+        u.plan_type.as_deref(),
+        Some("plus" | "pro" | "prolite" | "promax")
+    );
+    if class == api::BillingClass::RateLimited
+        && personal_subscription
+        && !u.credits.as_ref().is_some_and(|c| c.overage_limit_reached)
+    {
+        return class;
+    }
+    let organization = matches!(
+        u.plan_type.as_deref(),
+        Some("team" | "business" | "enterprise" | "edu")
+    );
+    let credits = u
+        .credits
+        .as_ref()
+        .is_some_and(|c| c.has_credits || c.unlimited || c.overage_limit_reached);
+    if class == api::BillingClass::RateLimited
+        && u.allows_overage()
+        && (organization || credits || u.spend_control.is_some())
+    {
+        api::BillingClass::Unknown
+    } else {
+        class
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn when_the_client_has_no_managed_alias_then_it_preserves_the_legacy_request() {
+        let request = TokenRequest::default();
+        let encoded = serde_json::to_value(request).unwrap();
+        assert!(encoded.get("alias").is_none());
+    }
+
+    #[test]
+    fn allowed_premium_window_at_100_keeps_token_billing_included() {
+        let usage = serde_json::from_value(json!({
+            "plan_type": "promax",
+            "rate_limit": {"allowed": true, "limit_reached": false,
+                "primary_window": {"used_percent": 100, "limit_window_seconds": 604800}},
+            "credits": {"has_credits": true, "unlimited": false, "overage_limit_reached": false},
+            "rate_limit_reset_credits": {"available_count": 1, "applicable_available_count": 0}
+        }))
+        .unwrap();
+        assert_eq!(usage_billing_class(&usage), api::BillingClass::RateLimited);
+        assert_eq!(usage.reset_credits_applicable(), 0);
+    }
+
+    #[test]
+    fn app_server_usage_based_billing_still_requires_approval() {
+        let limits = json!({
+            "rateLimits": {
+                "planType": "usage_based",
+                "allowed": true,
+                "limitReached": false,
+                "primary": {"usedPercent": 100, "windowDurationMins": 10080},
+                "credits": {"hasCredits": true, "unlimited": false}
+            }
+        });
+        assert_eq!(billing_class(&limits), api::BillingClass::UsageBased);
+        assert_ne!(billing_class(&limits), api::BillingClass::RateLimited);
+    }
+
+    #[test]
+    fn malformed_windows_never_gain_no_bill_status_from_admission_flags() {
+        let limits = json!({
+            "rateLimits": {
+                "planType": "promax",
+                "allowed": true,
+                "limitReached": false,
+                "primary": {"usedPercent": -1, "windowDurationMins": 10080}
+            }
+        });
+        assert_eq!(billing_class(&limits), api::BillingClass::Unknown);
+    }
+
+    #[test]
+    fn missing_window_data_never_gains_no_bill_status_from_admission_flags() {
+        let limits = json!({
+            "rateLimits": {
+                "planType": "promax",
+                "allowed": true,
+                "limitReached": false,
+                "primary": {"usedPercent": 100, "windowDurationMins": 10080},
+                "secondary": {"windowDurationMins": 300}
+            }
+        });
+        assert_eq!(billing_class(&limits), api::BillingClass::Unknown);
+    }
+
+    #[test]
+    fn organizational_limits_need_a_closed_spend_cap_to_prove_included_usage() {
+        for plan in ["team", "business", "enterprise", "edu"] {
+            let mut limits = json!({"rateLimits":{"planType":plan,"primary":{"usedPercent":0,"windowDurationMins":300},"credits":{"hasCredits":false,"unlimited":false}}});
+            assert_eq!(billing_class(&limits), api::BillingClass::Unknown);
+            limits["rateLimits"]["spendControl"] = json!({"reached":false});
+            assert_eq!(billing_class(&limits), api::BillingClass::Unknown);
+            limits["rateLimits"]["spendControl"] = json!({"reached":true});
+            assert_eq!(billing_class(&limits), api::BillingClass::RateLimited);
+        }
+    }
+
+    #[test]
+    fn overage_evidence_prevents_automatic_selection() {
+        let limits = json!({"rateLimits":{"planType":"pro","primary":{"usedPercent":0,"windowDurationMins":300},"credits":{"hasCredits":false,"unlimited":false,"overageLimitReached":true}}});
+        assert_eq!(billing_class(&limits), api::BillingClass::Unknown);
+    }
+
+    #[test]
+    fn subscription_overage_limit_with_paid_credits_still_requires_consent() {
+        let limits = json!({"rateLimits":{"planType":"pro","primary":{"usedPercent":15,"windowDurationMins":10080},"credits":{"hasCredits":true,"unlimited":false,"overageLimitReached":true}}});
+        assert_eq!(billing_class(&limits), api::BillingClass::Unknown);
+    }
+
+    #[test]
+    fn subscription_credits_with_headroom_do_not_require_spend_control() {
+        for plan in ["plus", "pro", "prolite", "promax"] {
+            let mut limits = json!({"rateLimits":{"planType":plan,"primary":{"usedPercent":0,"windowDurationMins":300},"credits":{"hasCredits":true,"unlimited":false},"spendControl":{"reached":true}}});
+            assert_eq!(billing_class(&limits), api::BillingClass::RateLimited);
+            limits["rateLimits"]["spendControl"]["reached"] = json!(false);
+            assert_eq!(billing_class(&limits), api::BillingClass::RateLimited);
+            limits["rateLimits"]
+                .as_object_mut()
+                .unwrap()
+                .remove("spendControl");
+            assert_eq!(billing_class(&limits), api::BillingClass::RateLimited);
+        }
+    }
+
+    #[test]
+    fn flat_spend_control_reached_proves_a_closed_organizational_cap() {
+        let limits = json!({"rateLimits":{"planType":"team","primary":{"usedPercent":15,"windowDurationMins":10080},"credits":{"hasCredits":true,"unlimited":false},"spendControlReached":true}});
+        assert_eq!(billing_class(&limits), api::BillingClass::RateLimited);
+    }
+
+    #[test]
+    fn flat_open_cap_overrides_legacy_closed_cap() {
+        let limits = json!({"rateLimits":{"planType":"team","primary":{"usedPercent":15},"credits":{"hasCredits":true,"unlimited":false},"spendControlReached":false,"spendControl":{"reached":true}}});
+        assert_eq!(billing_class(&limits), api::BillingClass::Unknown);
+    }
+
+    #[test]
+    fn unavailable_flat_cap_does_not_reuse_legacy_closed_cap() {
+        let limits = json!({"rateLimits":{"planType":"team","primary":{"usedPercent":15},"credits":{"hasCredits":true,"unlimited":false},"spendControlReached":null,"spendControl":{"reached":true}}});
+        let parsed = usage(&limits).unwrap();
+        assert_eq!(
+            parsed.rate_limit.unwrap().primary.unwrap().used_percent,
+            15.0
+        );
+        assert!(parsed.spend_control.is_none());
+        assert_eq!(billing_class(&limits), api::BillingClass::Unknown);
+    }
+
+    #[test]
+    fn invalid_flat_cap_does_not_reuse_legacy_closed_cap() {
+        let limits = json!({"rateLimits":{"planType":"team","primary":{"usedPercent":15},"credits":{"hasCredits":true,"unlimited":false},"spendControlReached":"true","spendControl":{"reached":true}}});
+        let parsed = usage(&limits).unwrap();
+        assert_eq!(
+            parsed.rate_limit.unwrap().primary.unwrap().used_percent,
+            15.0
+        );
+        assert!(parsed.spend_control.is_none());
+        assert_eq!(billing_class(&limits), api::BillingClass::Unknown);
+    }
+
+    #[test]
+    fn individual_limit_alone_does_not_prove_a_closed_cap() {
+        let limits = json!({"rateLimits":{"planType":"team","primary":{"usedPercent":15},"credits":{"hasCredits":true,"unlimited":false},"individualLimit":{"limit":0}}});
+        assert_eq!(billing_class(&limits), api::BillingClass::Unknown);
+    }
+
+    macro_rules! headroom_case {
+        ($name:ident, $primary:expr, $secondary:expr) => {
+            #[test]
+            fn $name() {
+                let limits = json!({"rateLimits":{"planType":"pro",
+                    "primary":$primary,"secondary":$secondary,
+                    "spendControl":{"reached":true}}});
+                assert_eq!(billing_class(&limits), api::BillingClass::Unknown);
+            }
+        };
+    }
+    headroom_case!(
+        when_primary_exhausted_then_consent_required,
+        json!({"usedPercent":100}),
+        json!({"usedPercent":15})
+    );
+    headroom_case!(
+        when_secondary_exhausted_then_consent_required,
+        json!({"usedPercent":15}),
+        json!({"usedPercent":100})
+    );
+    headroom_case!(
+        when_usage_negative_then_consent_required,
+        json!({"usedPercent":-1}),
+        json!({"usedPercent":15})
+    );
+    headroom_case!(
+        when_usage_missing_then_consent_required,
+        json!({}),
+        json!({"usedPercent":15})
+    );
+    headroom_case!(
+        when_usage_malformed_then_consent_required,
+        json!({"usedPercent":"15"}),
+        json!({"usedPercent":15})
+    );
+}

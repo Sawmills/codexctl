@@ -1,5 +1,5 @@
 //! Browser transport for explicit banked-reset approval.
-use super::{Broker, HttpError, actions, document, enrollment, login};
+use super::{AccountServer, HttpError, actions, document, enrollment, login};
 use axum::{
     Form,
     extract::{Query, State},
@@ -44,7 +44,7 @@ pub(super) async fn errors(
     response
 }
 
-fn require_gate(broker: &Broker) -> Result<(), HttpError> {
+fn require_gate(broker: &AccountServer) -> Result<(), HttpError> {
     if !broker.browser_resets_enabled {
         return Err(broker.error(StatusCode::SERVICE_UNAVAILABLE, "dashboard_reset_disabled"));
     }
@@ -65,7 +65,7 @@ pub(super) struct Selection {
 }
 
 pub(super) async fn page(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     Query(selection): Query<Selection>,
 ) -> Result<Response, HttpError> {
@@ -93,7 +93,7 @@ pub(super) async fn page(
 }
 
 pub(super) async fn submit(
-    State(broker): State<Broker>,
+    State(broker): State<AccountServer>,
     headers: HeaderMap,
     Form(input): Form<Input>,
 ) -> Result<Response, HttpError> {

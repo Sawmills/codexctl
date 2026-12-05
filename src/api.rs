@@ -61,11 +61,16 @@ pub struct RateLimitResponse {
     pub windows_partial: bool,
 }
 
+/// Whether a ChatGPT/Codex plan string denotes usage-based billing.
+pub fn is_usage_based_plan(plan: &str) -> bool {
+    plan.contains("usage_based")
+}
+
 impl RateLimitResponse {
     /// Classify the account before any automatic selection can spend credits.
     pub fn billing_class(&self) -> BillingClass {
         let plan = self.plan_type.as_deref();
-        if plan.is_some_and(|plan| plan.contains("usage_based")) {
+        if plan.is_some_and(is_usage_based_plan) {
             return BillingClass::UsageBased;
         }
         let has_credit_billing = self.credits.as_ref().is_some_and(|credits| {
@@ -84,6 +89,12 @@ impl RateLimitResponse {
             return BillingClass::UsageBased;
         }
         BillingClass::Unknown
+    }
+
+    /// True when overage is open (spend control not reached), meaning the
+    /// account can draw paid credits once included windows exhaust.
+    pub fn allows_overage(&self) -> bool {
+        !self.spend_control.as_ref().is_some_and(|s| s.reached)
     }
 
     /// How many banked resets are held, redeemable or not.
@@ -398,7 +409,7 @@ pub struct ConsumeResetResponse {
 }
 
 #[derive(Debug)]
-pub(crate) struct AuthExpired;
+pub struct AuthExpired;
 
 impl std::fmt::Display for AuthExpired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -407,14 +418,41 @@ impl std::fmt::Display for AuthExpired {
 }
 impl std::error::Error for AuthExpired {}
 
+/// Non-success HTTP status returned by an OpenAI backend endpoint (excluding
+/// 401/403, which are classified as [`AuthExpired`]).
 #[derive(Debug)]
-pub(crate) struct ResetRejected(pub reqwest::StatusCode);
-impl std::fmt::Display for ResetRejected {
+pub struct ApiStatusError(pub reqwest::StatusCode);
+
+impl std::fmt::Display for ApiStatusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "reset credits API rejected redemption (HTTP {})", self.0)
+        write!(f, "API returned {}", self.0)
     }
 }
-impl std::error::Error for ResetRejected {}
+impl std::error::Error for ApiStatusError {}
+
+#[derive(Debug)]
+pub(crate) enum ResetConsumeError {
+    AuthExpired,
+    Rejected(reqwest::StatusCode),
+    Other(anyhow::Error),
+}
+impl std::fmt::Display for ResetConsumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AuthExpired => AuthExpired.fmt(f),
+            Self::Rejected(status) => {
+                write!(f, "reset credits API rejected redemption (HTTP {status})")
+            }
+            Self::Other(error) => error.fmt(f),
+        }
+    }
+}
+impl std::error::Error for ResetConsumeError {}
+impl From<anyhow::Error> for ResetConsumeError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(error)
+    }
+}
 
 pub(crate) const RESET_CREDITS_URL: &str =
     "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
@@ -477,6 +515,11 @@ pub async fn consume_reset_credit_async(
         credit_id,
     )
     .await
+    .map_err(|error| match error {
+        ResetConsumeError::AuthExpired => AuthExpired.into(),
+        ResetConsumeError::Other(error) => error,
+        other => other.into(),
+    })
 }
 
 pub(crate) async fn consume_reset_credit_at(
@@ -486,7 +529,7 @@ pub(crate) async fn consume_reset_credit_at(
     account_id: Option<&str>,
     redeem_request_id: &str,
     credit_id: Option<&str>,
-) -> Result<ConsumeResetResponse> {
+) -> std::result::Result<ConsumeResetResponse, ResetConsumeError> {
     let mut body = serde_json::json!({ "redeem_request_id": redeem_request_id });
     if let Some(credit_id) = credit_id {
         body["credit_id"] = serde_json::Value::String(credit_id.to_string());
@@ -507,7 +550,7 @@ pub(crate) async fn consume_reset_credit_at(
 
     let status = resp.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(AuthExpired.into());
+        return Err(ResetConsumeError::AuthExpired);
     }
     if status.is_client_error()
         && !matches!(
@@ -515,15 +558,16 @@ pub(crate) async fn consume_reset_credit_at(
             reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
         )
     {
-        return Err(ResetRejected(status).into());
+        return Err(ResetConsumeError::Rejected(status));
     }
     if !status.is_success() {
-        anyhow::bail!("reset credits API returned {status}");
+        return Err(anyhow::anyhow!("reset credits API returned {status}").into());
     }
 
-    resp.json::<ConsumeResetResponse>()
+    Ok(resp
+        .json::<ConsumeResetResponse>()
         .await
-        .context("failed to parse reset redemption response")
+        .context("failed to parse reset redemption response")?)
 }
 
 /// A unique idempotency key for one redemption attempt.
@@ -622,14 +666,35 @@ pub fn fetch_usage(access_token: &str, account_id: Option<&str>) -> Result<RateL
 
     let status = resp.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        anyhow::bail!("expired");
+        return Err(AuthExpired.into());
     }
     if !status.is_success() {
-        anyhow::bail!("API returned {status}");
+        return Err(ApiStatusError(status).into());
     }
 
     resp.json::<RateLimitResponse>()
         .context("failed to parse rate limit response")
+}
+
+/// Best-effort lookup of the account's email address from `/backend-api/me`
+/// when the access token omits an email claim.
+pub fn fetch_email(access_token: &str) -> Option<String> {
+    let client = blocking_http_client().ok()?;
+    let resp = client
+        .get("https://chatgpt.com/backend-api/me")
+        .bearer_auth(access_token)
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    #[derive(Deserialize)]
+    struct MeResponse {
+        email: Option<String>,
+    }
+
+    resp.json::<MeResponse>().ok()?.email
 }
 
 pub async fn fetch_usage_async(
@@ -661,7 +726,7 @@ pub(crate) async fn fetch_usage_at(
         return Err(AuthExpired.into());
     }
     if !status.is_success() {
-        anyhow::bail!("API returned {status}");
+        return Err(ApiStatusError(status).into());
     }
 
     resp.json::<RateLimitResponse>()
@@ -762,14 +827,6 @@ pub fn extract_account_id(token: &str) -> Option<String> {
 /// Who a token belongs to, for deciding whether two credentials are the same
 /// account.
 ///
-/// `chatgpt_user_id` names the login when the token carries it. `sub` is the
-/// same fact by another name and every token has one, so it is the fallback —
-/// without it two seats in one workspace both resolve to "unknown" and an
-/// ownership guard reads that as agreement.
-pub fn token_login(token: &str) -> Option<String> {
-    token_logins(token).canonical()
-}
-
 /// Every login claim a token makes, kept apart by the claim it came from.
 ///
 /// Both are retained rather than one chosen, because a token gaining
@@ -841,11 +898,6 @@ pub fn token_logins(token: &str) -> Logins {
         uid: token_identity(token).and_then(|identity| identity.user_id),
         sub: token_subject(token),
     }
-}
-
-/// The same tag for a `chatgpt_user_id` already recorded in metadata.
-pub fn recorded_login(user_id: &str) -> String {
-    format!("uid:{user_id}")
 }
 
 /// What metadata alone can say about the login: a recorded `chatgpt_user_id`

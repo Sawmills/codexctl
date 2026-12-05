@@ -5,7 +5,7 @@ use crate::profile;
 
 pub fn run(json: bool) -> Result<()> {
     #[cfg(feature = "central-prototype")]
-    if codexctl::central::remote::show(false, None, json)? {
+    if crate::central::remote::show(false, None, json)? {
         return Ok(());
     }
     let profiles = profile::list_profiles()?;
@@ -14,13 +14,13 @@ pub fn run(json: bool) -> Result<()> {
         let rows: Vec<_> = profiles
             .iter()
             .map(|p| {
-                codexctl::status_json::AccountStatus::local(
+                crate::status_json::AccountStatus::local(
                     &p.meta,
                     active.as_deref() == Some(&p.meta.alias),
                 )
             })
             .collect();
-        return codexctl::status_json::print(&rows);
+        return crate::status_json::print(&rows);
     }
     if profiles.is_empty() {
         println!("no profiles saved. Use 'codexctl save' to save the current account.");

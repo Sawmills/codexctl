@@ -7,18 +7,23 @@
 //! streak spends its budget, the relay passes the failure through unchanged
 //! (and removes any upstream advice) so Codex stops and the board takes over.
 
-pub mod cli;
+use crate::MutexExt;
+pub(crate) mod cli;
 mod evidence;
 mod identity;
 mod policy;
 mod routing;
+mod sanitize;
+mod sse;
+mod stream;
+mod telemetry;
 mod terminal;
 mod watchdog;
 
-pub use terminal::TerminalObserver;
+pub(crate) use terminal::TerminalObserver;
 
 pub(crate) use routing::{
-    central_provider, configure as configure_central_route, preflight_configuration,
+    RouteProof, central_provider, configure as configure_central_route, preflight_configuration,
     preflight_route,
 };
 
@@ -32,6 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use aes_gcm::aead::{OsRng, rand_core::RngCore};
 use anyhow::{Context, Result, bail};
 use axum::{
     Router,
@@ -42,7 +48,6 @@ use axum::{
     routing::{get, post},
 };
 use futures::{Stream, StreamExt};
-use regex::Regex;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -50,6 +55,15 @@ use tokio::sync::mpsc::error::TrySendError;
 
 use crate::outcomes::{Outcomes, RequestOutcome, StopReport};
 use policy::{Advice, Http429, Kind, Streaks};
+use sanitize::{
+    evidence_error_code, failure_detail, failure_kind, failure_retry_headers, http_failure_detail,
+    normalized_type, partial_failure_event, retry_headers,
+};
+use sse::{
+    MAX_PARTIAL_FAILURE_INSPECTION, PartialTypeScanner, contains_failure_marker, find_frame_end,
+    frame_data, is_output, scan_event_type, scan_failure_code, scan_sse_event_name,
+    upstream_event_secs, with_retry_advice, without_retry_advice,
+};
 
 /// The only remote upstream the relay forwards to.
 const CHATGPT: &str = "https://chatgpt.com";
@@ -80,9 +94,7 @@ const STREAM_FAILURE_LOG_WINDOW: Duration = Duration::from_secs(60);
 const MAX_FAILURE_BODY: usize = 64 * 1024;
 const MAX_PENDING_FRAME_BYTES: usize = 64 * 1024;
 const MAX_HELD_FAILURE_BYTES: usize = 1024 * 1024;
-const MAX_PARTIAL_FAILURE_INSPECTION: usize = 256;
 const MAX_TYPE_COUNTS: usize = 64;
-const MAX_ERROR_KEYS: usize = 32;
 const HTTP_ERROR_PEEK_TIMEOUT: Duration = Duration::from_millis(50);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -192,83 +204,11 @@ impl RelayConfig {
     }
 }
 
-#[derive(Clone)]
-struct CentralReporter {
-    endpoint: String,
-    token: String,
-    client: reqwest::Client,
-}
-
-enum CentralSendFailure {
-    RateLimited,
-    Failed,
-}
-
-impl CentralReporter {
-    fn new(server: &str, token: &str) -> Result<Self> {
-        let mut url = reqwest::Url::parse(server.trim_end_matches('/'))?;
-        let host = url.host_str().context("central reporter needs a host")?;
-        let loopback = host == "localhost"
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|address| address.is_loopback());
-        if !matches!(url.scheme(), "http" | "https") {
-            bail!("central reporter needs an HTTP(S) server URL");
-        }
-        if url.scheme() == "http" && !loopback {
-            bail!("central reporter requires HTTPS except for loopback tests");
-        }
-        url.set_path(&format!(
-            "{}/v1/relay/capacity-events",
-            url.path().trim_end_matches('/')
-        ));
-        Ok(Self {
-            endpoint: url.to_string(),
-            token: token.to_owned(),
-            client: reqwest::Client::builder()
-                .connect_timeout(Duration::from_millis(100))
-                .build()
-                .context("could not build central reporter client")?,
-        })
-    }
-
-    async fn send(&self, event: &CentralEvent) -> std::result::Result<(), CentralSendFailure> {
-        let response = tokio::time::timeout(
-            CENTRAL_EVENT_SEND_TIMEOUT,
-            self.client
-                .post(&self.endpoint)
-                .bearer_auth(&self.token)
-                .json(event)
-                .send(),
-        )
-        .await
-        .map_err(|_| CentralSendFailure::Failed)?
-        .map_err(|_| CentralSendFailure::Failed)?;
-        if response.status().is_success() {
-            Ok(())
-        } else if response.status() == StatusCode::TOO_MANY_REQUESTS {
-            Err(CentralSendFailure::RateLimited)
-        } else {
-            Err(CentralSendFailure::Failed)
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct CapacityEvent {
-    kind: String,
-    model: String,
-    account_class: String,
-    outcome: String,
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum CentralEvent {
-    AccountCapacity(crate::central::capacity::Report),
-    Capacity(CapacityEvent),
-    Stop(StopReport),
-}
+use stream::{FrameRewriter, StreamTrace};
+use telemetry::{
+    CapacityEvent, CentralEvent, CentralReporter, CentralSendFailure, StreamFailureContext,
+    StreamFailureLogState, metrics,
+};
 
 #[derive(Clone)]
 struct Relay {
@@ -299,30 +239,6 @@ impl OpenStream {
 impl Drop for OpenStream {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-struct StreamFailureLogState {
-    window_start: Instant,
-    emitted: u64,
-    suppressed: u64,
-}
-
-struct StreamFailureContext<'a> {
-    advised: bool,
-    event: Option<&'a Value>,
-    request_id: Option<&'a str>,
-    http_status: Option<u16>,
-    body: Option<&'a Value>,
-}
-
-impl StreamFailureLogState {
-    fn new() -> Self {
-        Self {
-            window_start: Instant::now(),
-            emitted: 0,
-            suppressed: 0,
-        }
     }
 }
 
@@ -357,11 +273,7 @@ pub async fn serve(
                     Err(CentralSendFailure::Failed) => "send_failed",
                 };
                 {
-                    *dropped
-                        .lock()
-                        .expect("central drop metric lock")
-                        .entry(reason)
-                        .or_default() += 1;
+                    *dropped.lock_unpoisoned().entry(reason).or_default() += 1;
                 }
             }
         });
@@ -506,9 +418,11 @@ async fn forward(State(relay): State<Relay>, request: Request) -> Response {
         && turn_metadata
             .as_ref()
             .is_none_or(|v| v["request_kind"] == "turn" && v["thread_source"] == "user");
+    let mut capacity_id_bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut capacity_id_bytes);
     let labels = Labels {
         capacity_observed: Arc::new(OnceLock::new()),
-        capacity_id: crate::central::enrollment::random_bytes()
+        capacity_id: capacity_id_bytes
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect(),
@@ -565,11 +479,7 @@ async fn forward(State(relay): State<Relay>, request: Request) -> Response {
     };
     let status = upstream.status();
     if labels.terminal_request && !status.is_server_error() {
-        relay
-            .terminal
-            .lock()
-            .expect("terminal receipt lock")
-            .clear(&labels);
+        relay.terminal.lock_unpoisoned().clear(&labels);
     }
     let headers_at = Instant::now();
     let mut headers = upstream.headers().clone();
@@ -695,10 +605,7 @@ impl Relay {
         // An already-counted terminal capacity response needs no second
         // confirmation, including HTTP retries without native turn metadata.
         if report.lane_stop == crate::outcomes::StopReason::Capacity {
-            self.terminal
-                .lock()
-                .expect("terminal receipt lock")
-                .counted(labels);
+            self.terminal.lock_unpoisoned().counted(labels);
         }
         self.evidence.observe(evidence::Metadata {
             status,
@@ -731,8 +638,7 @@ impl Relay {
         };
         *self
             .central_dropped
-            .lock()
-            .expect("central drop metric lock")
+            .lock_unpoisoned()
             .entry(reason)
             .or_default() += 1;
     }
@@ -786,15 +692,12 @@ impl Relay {
                 request_id.as_deref(),
             );
         }
-        self.terminal
-            .lock()
-            .expect("terminal receipt lock")
-            .observe(
-                &labels,
-                status.as_u16(),
-                error.as_ref().and_then(evidence_error_code),
-                request_id.as_deref(),
-            );
+        self.terminal.lock_unpoisoned().observe(
+            &labels,
+            status.as_u16(),
+            error.as_ref().and_then(evidence_error_code),
+            request_id.as_deref(),
+        );
         if let Some(report) = self.outcomes.request().terminal(
             status.as_u16(),
             error.as_ref().and_then(evidence_error_code),
@@ -853,8 +756,7 @@ impl Relay {
         };
         *self
             .stream_failures
-            .lock()
-            .expect("stream failure metric lock")
+            .lock_unpoisoned()
             .entry((kind, stage, labels.model.clone(), labels.account_class))
             .or_default() += 1;
         let line = json!({
@@ -896,7 +798,7 @@ impl Relay {
 
     fn log_stream_failure(&self, line: Value) {
         self.flush_suppression_summary();
-        let mut limiter = self.stream_log.lock().expect("stream log lock");
+        let mut limiter = crate::lock_unpoisoned(&self.stream_log);
         if limiter.emitted < STREAM_FAILURE_LOG_LIMIT {
             limiter.emitted += 1;
             (self.log)(&line.to_string());
@@ -907,7 +809,7 @@ impl Relay {
 
     fn flush_suppression_summary(&self) {
         let suppressed = {
-            let mut limiter = self.stream_log.lock().expect("stream log lock");
+            let mut limiter = crate::lock_unpoisoned(&self.stream_log);
             if limiter.window_start.elapsed() < STREAM_FAILURE_LOG_WINDOW {
                 return;
             }
@@ -979,10 +881,7 @@ impl Relay {
         match class {
             Http429::Terminal => {
                 // Codex stops on this; the next request is a resume.
-                self.streaks
-                    .lock()
-                    .expect("streak lock")
-                    .end(&labels.thread);
+                self.streaks.lock_unpoisoned().end(&labels.thread);
                 self.event(
                     Kind::Rate429,
                     &labels,
@@ -1039,7 +938,7 @@ impl Relay {
             );
         }
         let advice = {
-            let mut streaks = self.streaks.lock().expect("streak lock");
+            let mut streaks = crate::lock_unpoisoned(&self.streaks);
             streaks.failure(&labels.thread, kind, Instant::now(), upstream_secs)
         };
         match advice {
@@ -1062,11 +961,7 @@ impl Relay {
 
     fn success(&self, labels: &Labels) {
         self.account_capacity(labels, crate::central::capacity::Outcome::Completed, None);
-        let recovered = self
-            .streaks
-            .lock()
-            .expect("streak lock")
-            .success(&labels.thread);
+        let recovered = self.streaks.lock_unpoisoned().success(&labels.thread);
         if let Some(recovered) = recovered {
             self.event(
                 recovered.kind,
@@ -1088,8 +983,7 @@ impl Relay {
     ) {
         *self
             .counts
-            .lock()
-            .expect("metric lock")
+            .lock_unpoisoned()
             .entry((
                 kind.label(),
                 labels.model.clone(),
@@ -1142,1305 +1036,6 @@ impl Relay {
             .filter(|model| crate::RELAY_KNOWN_MODELS.contains(&model.as_str()))
             .unwrap_or_else(|| "other".into())
     }
-}
-
-struct StreamTrace {
-    started: Instant,
-    first_output: Option<Instant>,
-    types: Vec<(String, u64)>,
-    counts: BTreeMap<String, u64>,
-    truncated: bool,
-    terminal: bool,
-    failure_recorded: bool,
-}
-
-impl StreamTrace {
-    fn new(started: Instant) -> Self {
-        Self {
-            started,
-            first_output: None,
-            types: Vec::new(),
-            counts: BTreeMap::new(),
-            truncated: false,
-            terminal: false,
-            failure_recorded: false,
-        }
-    }
-
-    fn record_type(&mut self, kind: &str, now: Instant) {
-        let kind = normalized_type(kind);
-        if let Some(count) = self.counts.get_mut(&kind) {
-            *count += 1;
-        } else if self.counts.len() < MAX_TYPE_COUNTS {
-            self.counts.insert(kind.clone(), 1);
-        }
-        if self.types.last().is_some_and(|(last, _)| last == &kind) {
-            self.types.last_mut().expect("last type exists").1 += 1;
-        } else if self.types.len() < 32 {
-            self.types.push((kind.clone(), 1));
-        } else {
-            self.truncated = true;
-        }
-        if is_output(kind.as_str()) && self.first_output.is_none() {
-            self.first_output = Some(now);
-        }
-        if matches!(
-            kind.as_str(),
-            "response.completed" | "response.failed" | "response.incomplete" | "error"
-        ) {
-            self.terminal = true;
-        }
-    }
-
-    fn types_json(&self) -> Value {
-        Value::Array(
-            self.types
-                .iter()
-                .map(|(kind, count)| json!([kind, count]))
-                .collect(),
-        )
-    }
-}
-
-/// Adds capacity advice while retaining output already delivered.
-/// The relay never replays a request; Codex owns retry and prior output.
-struct FrameRewriter {
-    relay: Relay,
-    outcome: RequestOutcome,
-    labels: Labels,
-    request_id: Option<String>,
-    headers: HeaderMap,
-    pending: Vec<u8>,
-    forwarded: usize,
-    partial_scanner: PartialTypeScanner,
-    partial_scanned: usize,
-    frame_search_start: usize,
-    is_responses: bool,
-    trace: StreamTrace,
-    http_status: u16,
-    pending_kind: Option<String>,
-    failure_frame_truncated: bool,
-}
-
-#[derive(Default)]
-struct JsonContainer {
-    via: Option<String>,
-    key: Option<String>,
-    expecting_key: bool,
-    array: bool,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Capture {
-    Key,
-    Kind,
-    Code,
-    RetryAfter,
-    RetryAfterMs,
-    ShouldRetry,
-    Skip,
-}
-
-#[derive(Default)]
-struct PartialTypeScanner {
-    started: bool,
-    containers: Vec<JsonContainer>,
-    overflow_depth: usize,
-    capture_value: Option<Capture>,
-    capture: Vec<u8>,
-    capture_truncated: bool,
-    hint: Option<String>,
-    code: Option<String>,
-    retry_headers: BTreeMap<String, String>,
-    string_escape: bool,
-}
-
-impl PartialTypeScanner {
-    fn feed(&mut self, bytes: &[u8]) {
-        for &byte in bytes {
-            if let Some(mode) = self.capture_value {
-                if byte == b'"' && !self.string_escape {
-                    let value = (!self.capture_truncated && mode != Capture::Skip)
-                        .then(|| {
-                            let mut quoted = Vec::with_capacity(self.capture.len() + 2);
-                            quoted.push(b'"');
-                            quoted.extend_from_slice(&self.capture);
-                            quoted.push(b'"');
-                            serde_json::from_slice::<String>(&quoted).ok()
-                        })
-                        .flatten();
-                    match mode {
-                        Capture::Key => {
-                            if let Some(container) = self.containers.last_mut() {
-                                container.key = value;
-                                container.expecting_key = false;
-                            }
-                        }
-                        Capture::Kind => self.hint = value,
-                        Capture::Code => self.code = value,
-                        Capture::RetryAfter | Capture::RetryAfterMs | Capture::ShouldRetry => {
-                            let name = match mode {
-                                Capture::RetryAfter => "retry-after",
-                                Capture::RetryAfterMs => "retry-after-ms",
-                                _ => "x-should-retry",
-                            };
-                            if let Some(value) =
-                                value.and_then(|value| evidence::retry_header(name, &value))
-                            {
-                                self.retry_headers.insert(name.into(), value);
-                            }
-                        }
-                        Capture::Skip => {}
-                    }
-                    self.capture_value = None;
-                    self.capture.clear();
-                    self.capture_truncated = false;
-                    continue;
-                }
-                if mode != Capture::Skip {
-                    if self.capture.len() < 64 {
-                        self.capture.push(byte);
-                    } else {
-                        self.capture_truncated = true;
-                    }
-                }
-                if self.string_escape {
-                    self.string_escape = false;
-                } else if byte == b'\\' {
-                    self.string_escape = true;
-                }
-                continue;
-            }
-            if !self.started {
-                if byte == b'{' {
-                    self.started = true;
-                    self.containers.push(JsonContainer {
-                        expecting_key: true,
-                        ..JsonContainer::default()
-                    });
-                }
-                continue;
-            }
-            match byte {
-                b'"' => {
-                    let container = self.containers.last();
-                    let mode = if self.overflow_depth != 0 {
-                        Capture::Skip
-                    } else if container
-                        .is_some_and(|container| container.expecting_key && !container.array)
-                    {
-                        Capture::Key
-                    } else if self.containers.len() == 1
-                        && container.and_then(|container| container.key.as_deref()) == Some("type")
-                    {
-                        Capture::Kind
-                    } else if self.containers.len() == 3
-                        && self.containers[1].via.as_deref() == Some("response")
-                        && self.containers[2].via.as_deref() == Some("error")
-                        && container.and_then(|container| container.key.as_deref()) == Some("code")
-                    {
-                        Capture::Code
-                    } else if self.containers.len() == 4
-                        && self.containers[1].via.as_deref() == Some("response")
-                        && self.containers[2].via.as_deref() == Some("error")
-                        && self.containers[3].via.as_deref() == Some("headers")
-                    {
-                        match container
-                            .and_then(|container| container.key.as_deref())
-                            .map(str::to_ascii_lowercase)
-                            .as_deref()
-                        {
-                            Some("retry-after") => Capture::RetryAfter,
-                            Some("retry-after-ms") => Capture::RetryAfterMs,
-                            Some("x-should-retry") => Capture::ShouldRetry,
-                            _ => Capture::Skip,
-                        }
-                    } else {
-                        Capture::Skip
-                    };
-                    self.capture_value = Some(mode);
-                    self.capture.clear();
-                    self.capture_truncated = false;
-                }
-                b'{' | b'[' => {
-                    if self.overflow_depth > 0 || self.containers.len() == 64 {
-                        self.overflow_depth += 1;
-                    } else {
-                        let via = self
-                            .containers
-                            .last()
-                            .filter(|container| !container.array)
-                            .and_then(|container| container.key.clone());
-                        self.containers.push(JsonContainer {
-                            via,
-                            array: byte == b'[',
-                            expecting_key: byte == b'{',
-                            ..JsonContainer::default()
-                        });
-                    }
-                }
-                b'}' | b']' => {
-                    if self.overflow_depth > 0 {
-                        self.overflow_depth -= 1;
-                    } else {
-                        self.containers.pop();
-                    }
-                }
-                b',' if self.overflow_depth == 0 => {
-                    if let Some(container) = self.containers.last_mut() {
-                        container.expecting_key = !container.array;
-                        container.key = None;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    fn take_hint(&mut self) -> Option<String> {
-        self.hint.take()
-    }
-    fn reset(&mut self) {
-        *self = Self::default();
-    }
-}
-
-impl FrameRewriter {
-    fn new(
-        relay: Relay,
-        labels: Labels,
-        request_id: Option<String>,
-        headers: HeaderMap,
-        headers_at: Instant,
-        is_responses: bool,
-        http_status: u16,
-    ) -> Self {
-        Self {
-            outcome: relay.outcomes.request(),
-            relay,
-            labels,
-            request_id,
-            headers,
-            pending: Vec::new(),
-            forwarded: 0,
-            partial_scanner: PartialTypeScanner::default(),
-            partial_scanned: 0,
-            frame_search_start: 0,
-            is_responses,
-            trace: StreamTrace::new(headers_at),
-            http_status,
-            pending_kind: None,
-            failure_frame_truncated: false,
-        }
-    }
-
-    /// Dropping the returned stream (the client left) drops the upstream
-    /// response, which closes the upstream connection.
-    fn wrap(
-        self,
-        upstream: impl Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
-    ) -> impl Stream<Item = std::io::Result<Bytes>> + Send + 'static {
-        futures::stream::unfold(
-            (Box::pin(upstream), self, false),
-            |(mut upstream, mut frames, done)| async move {
-                if done {
-                    return None;
-                }
-                loop {
-                    match upstream.next().await {
-                        Some(Ok(chunk)) => {
-                            let out = frames.push(&chunk);
-                            if !out.is_empty() {
-                                return Some((Ok(Bytes::from(out)), (upstream, frames, false)));
-                            }
-                        }
-                        Some(Err(error)) => {
-                            frames.finish_truncated();
-                            return Some((
-                                Err(std::io::Error::other(error)),
-                                (upstream, frames, true),
-                            ));
-                        }
-                        None => {
-                            let rest = frames.finish_eof();
-                            if !rest.is_empty() {
-                                return Some((Ok(Bytes::from(rest)), (upstream, frames, true)));
-                            }
-                            return None;
-                        }
-                    }
-                }
-            },
-        )
-    }
-
-    /// Returns the bytes ready to send. Whole frames are inspected throughout
-    /// the stream; only trigger frames are parsed after output starts.
-    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
-        self.pending.extend_from_slice(chunk);
-        let mut out = Vec::new();
-        loop {
-            let Some(end) = find_frame_end(&self.pending[self.frame_search_start..])
-                .map(|end| end + self.frame_search_start)
-            else {
-                self.frame_search_start = self.pending.len().saturating_sub(3);
-                self.scan_partial_pending();
-                if self.pending_kind.is_none() {
-                    self.pending_kind = scan_sse_event_name(&self.pending);
-                }
-                break;
-            };
-            self.scan_partial_pending_until(end);
-            let mut frame: Vec<u8> = self.pending.drain(..end).collect();
-            self.frame_search_start = 0;
-            self.partial_scanned = self.partial_scanned.saturating_sub(end);
-            let hinted_kind = self.partial_scanner.take_hint();
-            let hinted_code = self.partial_scanner.code.take();
-            if self.failure_frame_truncated
-                || (frame.len() > MAX_HELD_FAILURE_BYTES
-                    && hinted_kind
-                        .as_deref()
-                        .or(self.pending_kind.as_deref())
-                        .is_none_or(|kind| {
-                            matches!(kind, "response.failed" | "error" | "response.incomplete")
-                        }))
-            {
-                let mut event = partial_failure_event(
-                    "response.failed",
-                    hinted_code
-                        .clone()
-                        .or_else(|| Some("relay_frame_too_large".into())),
-                );
-                event["response"]["error"]["headers"] = json!(self.partial_scanner.retry_headers);
-                frame = format!("event: response.failed\ndata: {event}\n\n").into_bytes();
-                self.failure_frame_truncated = false;
-                self.trace.truncated = true;
-            }
-            self.partial_scanner.reset();
-            let forwarded = self.forwarded.min(end);
-            self.forwarded = self.forwarded.saturating_sub(end);
-            let output = self.frame(frame, hinted_kind, hinted_code);
-            self.pending_kind = None;
-            if forwarded < output.len() {
-                out.extend_from_slice(&output[forwarded..]);
-            }
-        }
-        // Output fragments may stream promptly. A possible failure is held
-        // until classified so its advice can be changed before it is forwarded.
-        let kind = self
-            .partial_scanner
-            .hint
-            .as_deref()
-            .map(str::to_owned)
-            .or_else(|| self.pending_kind.clone())
-            .or_else(|| scan_sse_event_name(&self.pending));
-        let ordinary = !self.failure_frame_truncated
-            && kind.as_deref().is_some_and(|kind| {
-                !matches!(kind, "response.failed" | "error" | "response.incomplete")
-            });
-        if ordinary {
-            out.extend_from_slice(&self.pending[self.forwarded..]);
-            self.forwarded = self.pending.len();
-        }
-        if ordinary && self.pending.len() > MAX_PENDING_FRAME_BYTES {
-            self.scan_partial_pending();
-            let flush = self.pending.len() - MAX_PENDING_FRAME_BYTES;
-            if self.forwarded < flush {
-                out.extend_from_slice(&self.pending[self.forwarded..flush]);
-                self.forwarded = flush;
-            }
-            self.pending.drain(..flush);
-            self.forwarded = self.forwarded.saturating_sub(flush);
-            self.partial_scanned = self.partial_scanned.saturating_sub(flush);
-            self.frame_search_start = self.frame_search_start.saturating_sub(flush);
-        } else if !ordinary && self.pending.len() > MAX_HELD_FAILURE_BYTES {
-            // Never forward a failure prefix: advice may precede a late code.
-            // Keep only delimiter lookbehind and bounded metadata. No disk spool.
-            let discard = self.pending.len().saturating_sub(4);
-            self.pending.drain(..discard);
-            self.forwarded = self.forwarded.saturating_sub(discard);
-            self.partial_scanned = self.partial_scanned.saturating_sub(discard);
-            self.frame_search_start = self.frame_search_start.saturating_sub(discard);
-            self.failure_frame_truncated = true;
-        }
-        out
-    }
-
-    fn scan_partial_pending(&mut self) {
-        self.scan_partial_pending_until(self.pending.len());
-    }
-
-    fn scan_partial_pending_until(&mut self, end: usize) {
-        if self.partial_scanned < end {
-            self.partial_scanner
-                .feed(&self.pending[self.partial_scanned..end]);
-            self.partial_scanned = end;
-        }
-    }
-
-    fn finish_truncated(&mut self) {
-        if !self.is_responses {
-            return;
-        }
-        if !self.trace.terminal && !self.trace.failure_recorded {
-            self.trace.failure_recorded = true;
-            self.trace.terminal = true;
-            self.relay.stream_failure(
-                &self.trace,
-                &self.labels,
-                "truncated",
-                &self.headers,
-                StreamFailureContext {
-                    advised: false,
-                    event: None,
-                    request_id: self.request_id.as_deref(),
-                    http_status: Some(self.http_status),
-                    body: None,
-                },
-            );
-        }
-    }
-
-    fn finish_eof(&mut self) -> Vec<u8> {
-        let rest = if self.failure_frame_truncated {
-            let code = self
-                .partial_scanner
-                .code
-                .take()
-                .or_else(|| Some("relay_frame_too_large".into()));
-            let mut event = partial_failure_event("response.failed", code.clone());
-            event["response"]["error"]["headers"] = json!(self.partial_scanner.retry_headers);
-            self.trace.truncated = true;
-            self.frame(
-                format!("event: response.failed\ndata: {event}\n\n").into_bytes(),
-                Some("response.failed".into()),
-                code,
-            )
-        } else {
-            self.finish_truncated();
-            self.pending[self.forwarded..].to_vec()
-        };
-        self.pending.clear();
-        self.forwarded = 0;
-        rest
-    }
-
-    fn frame(
-        &mut self,
-        frame: Vec<u8>,
-        hinted_kind: Option<String>,
-        hinted_code: Option<String>,
-    ) -> Vec<u8> {
-        let Some(kind) = scan_event_type(&frame)
-            .or_else(|| scan_sse_event_name(&frame))
-            .or(hinted_kind)
-            .or_else(|| {
-                if self.trace.first_output.is_none() || contains_failure_marker(&frame) {
-                    frame_data(&frame).and_then(|event| {
-                        event.get("type").and_then(Value::as_str).map(str::to_owned)
-                    })
-                } else {
-                    None
-                }
-            })
-        else {
-            return frame;
-        };
-        let now = Instant::now();
-        self.trace.record_type(&kind, now);
-        if is_output(&kind) {
-            if kind == "response.completed" {
-                self.relay.success(&self.labels);
-            }
-            return frame;
-        }
-        if !matches!(
-            kind.as_str(),
-            "response.failed" | "error" | "response.incomplete"
-        ) {
-            return frame;
-        }
-        let parsed_event = if frame.len() <= MAX_HELD_FAILURE_BYTES {
-            frame_data(&frame)
-        } else {
-            None
-        };
-        let event = parsed_event.as_ref().cloned().or_else(|| {
-            Some(partial_failure_event(
-                &kind,
-                hinted_code.or_else(|| {
-                    scan_failure_code(&frame[..frame.len().min(MAX_PARTIAL_FAILURE_INSPECTION)])
-                }),
-            ))
-        });
-        let mut advised = false;
-        let mut output = frame;
-        let overloaded =
-            kind == "response.failed" && event.as_ref().is_some_and(policy::is_overloaded_failure);
-        if !overloaded {
-            self.relay
-                .streaks
-                .lock()
-                .expect("streak lock")
-                .end(&self.labels.thread);
-        }
-        if overloaded {
-            let event_value = event.as_ref().expect("overload event exists");
-            output = match self.relay.failure(
-                Kind::Overloaded,
-                &self.labels,
-                self.request_id.as_deref(),
-                upstream_event_secs(event_value),
-            ) {
-                Some(secs) => {
-                    advised = true;
-                    with_retry_advice(&output, event_value.clone(), secs)
-                }
-                None => without_retry_advice(output, event_value.clone()),
-            };
-        }
-        let failure_kind = failure_kind(&kind, event.as_ref());
-        if let Some(report) = self.outcome.terminal(
-            self.http_status,
-            event.as_ref().and_then(evidence_error_code),
-            advised,
-        ) {
-            self.relay.lane_stop(
-                report,
-                &self.labels,
-                self.request_id.as_deref(),
-                self.http_status,
-            );
-        }
-        if !self.trace.failure_recorded {
-            self.trace.failure_recorded = true;
-            self.relay.stream_failure(
-                &self.trace,
-                &self.labels,
-                failure_kind,
-                &self.headers,
-                StreamFailureContext {
-                    advised,
-                    event: event.as_ref(),
-                    request_id: self.request_id.as_deref(),
-                    http_status: Some(self.http_status),
-                    body: None,
-                },
-            );
-        }
-        output
-    }
-}
-
-/// Events that carry model output or a completed response.
-fn is_output(kind: &str) -> bool {
-    kind == "response.completed"
-        || [
-            "response.output_item.",
-            "response.output_text.",
-            "response.reasoning",
-            "response.content_part.",
-            "response.audio.",
-            "response.audio_transcript.",
-            "response.function_call_arguments.",
-            "response.refusal.",
-        ]
-        .iter()
-        .any(|prefix| kind.starts_with(prefix))
-}
-
-/// Numeric `error.headers["retry-after"]` sent by upstream on a streamed error.
-fn upstream_event_secs(event: &Value) -> Option<u64> {
-    event
-        .pointer("/response/error/headers")?
-        .as_object()?
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
-        .and_then(|(_, value)| match value {
-            Value::String(text) => text.trim().parse().ok(),
-            Value::Number(number) => number.as_u64(),
-            _ => None,
-        })
-}
-
-/// Index just past the blank line that ends the first frame (LF or CRLF).
-fn find_frame_end(buffer: &[u8]) -> Option<usize> {
-    let lf = buffer.windows(2).position(|w| w == b"\n\n").map(|i| i + 2);
-    let crlf = buffer
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4);
-    match (lf, crlf) {
-        (Some(lf), Some(crlf)) => Some(lf.min(crlf)),
-        (lf, crlf) => lf.or(crlf),
-    }
-}
-
-fn frame_data(frame: &[u8]) -> Option<Value> {
-    let text = std::str::from_utf8(frame).ok()?;
-    let data: Vec<&str> = text
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(|line| line.strip_prefix(' ').unwrap_or(line))
-        .collect();
-    if data.is_empty() {
-        return None;
-    }
-    serde_json::from_str(&data.join("\n")).ok()
-}
-
-/// Reads only the first data line and at most 256 bytes to identify an event.
-/// Trigger frames are parsed fully only after this bounded scan succeeds.
-fn scan_event_type(frame: &[u8]) -> Option<String> {
-    let mut payload = Vec::with_capacity(256);
-    for line in frame.split(|byte| *byte == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let Some(data) = line.strip_prefix(b"data:") else {
-            continue;
-        };
-        let data = data.strip_prefix(b" ").unwrap_or(data);
-        let remaining = 256usize.saturating_sub(payload.len());
-        payload.extend_from_slice(&data[..data.len().min(remaining)]);
-        if payload.len() >= 256 {
-            break;
-        }
-        payload.push(b'\n');
-    }
-    scan_top_level_type(&payload)
-}
-
-fn scan_sse_event_name(frame: &[u8]) -> Option<String> {
-    frame
-        .split_inclusive(|byte| *byte == b'\n')
-        .find_map(|line| {
-            // A chunk can stop midway through a name. Only a complete line proves
-            // that this frame is ordinary output rather than response.failed.
-            let line = line.strip_suffix(b"\n")?;
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let name = line.strip_prefix(b"event:")?.trim_ascii();
-            (!name.is_empty())
-                .then(|| std::str::from_utf8(name).ok().map(str::to_owned))
-                .flatten()
-        })
-}
-
-fn scan_top_level_type(data: &[u8]) -> Option<String> {
-    let mut cursor = 0;
-    skip_json_whitespace(data, &mut cursor);
-    if data.get(cursor) != Some(&b'{') {
-        return None;
-    }
-    cursor += 1;
-    loop {
-        skip_json_whitespace(data, &mut cursor);
-        if data.get(cursor) == Some(&b'}') {
-            return None;
-        }
-        let key = parse_json_string(data, &mut cursor)?;
-        skip_json_whitespace(data, &mut cursor);
-        if data.get(cursor) != Some(&b':') {
-            return None;
-        }
-        cursor += 1;
-        skip_json_whitespace(data, &mut cursor);
-        if key == "type" {
-            return parse_json_string(data, &mut cursor);
-        }
-        cursor = skip_json_value(data, cursor)?;
-        skip_json_whitespace(data, &mut cursor);
-        match data.get(cursor) {
-            Some(b',') => cursor += 1,
-            Some(b'}') => return None,
-            _ => return None,
-        }
-    }
-}
-
-fn scan_failure_code(data: &[u8]) -> Option<String> {
-    let mut payload = Vec::with_capacity(MAX_PARTIAL_FAILURE_INSPECTION);
-    for line in data.split(|byte| *byte == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        let Some(data) = line.strip_prefix(b"data:") else {
-            continue;
-        };
-        let data = data.strip_prefix(b" ").unwrap_or(data);
-        let remaining = MAX_PARTIAL_FAILURE_INSPECTION.saturating_sub(payload.len());
-        payload.extend_from_slice(&data[..data.len().min(remaining)]);
-        if payload.len() >= MAX_PARTIAL_FAILURE_INSPECTION {
-            break;
-        }
-        payload.push(b'\n');
-    }
-    let mut cursor = 0;
-    skip_json_whitespace(&payload, &mut cursor);
-    scan_object_path(&payload, &mut cursor, &["response", "error", "code"])
-}
-
-fn scan_object_path(data: &[u8], cursor: &mut usize, path: &[&str]) -> Option<String> {
-    if data.get(*cursor) != Some(&b'{') || path.is_empty() {
-        return None;
-    }
-    *cursor += 1;
-    loop {
-        skip_json_whitespace(data, cursor);
-        if data.get(*cursor) == Some(&b'}') {
-            return None;
-        }
-        let key = parse_json_string(data, cursor)?;
-        skip_json_whitespace(data, cursor);
-        if data.get(*cursor) != Some(&b':') {
-            return None;
-        }
-        *cursor += 1;
-        skip_json_whitespace(data, cursor);
-        if key == path[0] {
-            if path.len() == 1 {
-                return parse_json_string(data, cursor);
-            }
-            return scan_object_path(data, cursor, &path[1..]);
-        }
-        *cursor = skip_json_value(data, *cursor)?;
-        skip_json_whitespace(data, cursor);
-        match data.get(*cursor) {
-            Some(b',') => *cursor += 1,
-            Some(b'}') => return None,
-            _ => return None,
-        }
-    }
-}
-
-fn skip_json_whitespace(data: &[u8], cursor: &mut usize) {
-    while data.get(*cursor).is_some_and(u8::is_ascii_whitespace) {
-        *cursor += 1;
-    }
-}
-
-fn parse_json_string(data: &[u8], cursor: &mut usize) -> Option<String> {
-    let start = *cursor;
-    if data.get(*cursor) != Some(&b'\"') {
-        return None;
-    }
-    *cursor += 1;
-    let mut escaped = false;
-    while let Some(&byte) = data.get(*cursor) {
-        *cursor += 1;
-        if escaped {
-            escaped = false;
-        } else if byte == b'\\' {
-            escaped = true;
-        } else if byte == b'\"' {
-            return serde_json::from_slice(&data[start..*cursor]).ok();
-        }
-    }
-    None
-}
-
-fn skip_json_value(data: &[u8], mut cursor: usize) -> Option<usize> {
-    let opening = *data.get(cursor)?;
-    if opening == b'\"' {
-        parse_json_string(data, &mut cursor)?;
-        return Some(cursor);
-    }
-    if opening == b'{' || opening == b'[' {
-        let mut stack = vec![opening];
-        cursor += 1;
-        let mut escaped = false;
-        while let Some(&byte) = data.get(cursor) {
-            cursor += 1;
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'\"' {
-                while let Some(&inner) = data.get(cursor) {
-                    cursor += 1;
-                    if inner == b'\\' {
-                        cursor += 1;
-                    } else if inner == b'\"' {
-                        break;
-                    }
-                }
-            } else if byte == b'{' || byte == b'[' {
-                stack.push(byte);
-            } else if byte == b'}' || byte == b']' {
-                let expected = if byte == b'}' { b'{' } else { b'[' };
-                if stack.pop()? != expected {
-                    return None;
-                }
-                if stack.is_empty() {
-                    return Some(cursor);
-                }
-            }
-        }
-        return None;
-    }
-    while data
-        .get(cursor)
-        .is_some_and(|byte| !matches!(byte, b',' | b'}' | b']'))
-    {
-        cursor += 1;
-    }
-    Some(cursor)
-}
-
-fn contains_failure_marker(frame: &[u8]) -> bool {
-    [
-        b"response.failed".as_slice(),
-        b"response.incomplete",
-        b"response.completed",
-        b"\"error\"",
-    ]
-    .iter()
-    .any(|marker| frame.windows(marker.len()).any(|window| window == *marker))
-}
-
-fn normalized_type(kind: &str) -> String {
-    if (1..=64).contains(&kind.len())
-        && kind.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'.' || byte == b'_'
-        })
-    {
-        kind.to_owned()
-    } else {
-        "other".to_owned()
-    }
-}
-
-fn failure_kind(kind: &str, event: Option<&Value>) -> &'static str {
-    match kind {
-        "error" => "error_event",
-        "response.incomplete" => "incomplete",
-        "response.failed" => match event
-            .and_then(|event| event.pointer("/response/error/code"))
-            .and_then(Value::as_str)
-        {
-            Some("server_is_overloaded") => "overloaded",
-            Some("rate_limit_exceeded" | "slow_down") => "rate_limited",
-            _ => "other_code",
-        },
-        _ => "other_code",
-    }
-}
-
-fn partial_failure_event(kind: &str, code: Option<String>) -> Value {
-    match code {
-        Some(code) if kind == "response.failed" => {
-            json!({"type": kind, "response": {"error": {"code": code}}})
-        }
-        _ => json!({"type": kind}),
-    }
-}
-
-fn failure_detail(event: &Value) -> Value {
-    let mut detail = serde_json::Map::new();
-    let event_type = event.get("type").and_then(Value::as_str).unwrap_or("other");
-    detail.insert("type".into(), Value::String(normalized_type(event_type)));
-    let mut error_keys = Vec::new();
-    if let Some(response) = event.get("response").and_then(Value::as_object) {
-        let mut response_detail = serde_json::Map::new();
-        if let Some(value) = response
-            .get("status")
-            .and_then(Value::as_u64)
-            .filter(|status| *status <= 999)
-        {
-            response_detail.insert("status".into(), json!(value));
-        }
-        if let Some(error) = response.get("error").and_then(Value::as_object) {
-            response_detail.insert("error".into(), error_fields(error));
-            error_keys.extend(
-                error
-                    .keys()
-                    .filter_map(|key| allowlisted_error_key(key).map(str::to_owned))
-                    .take(MAX_ERROR_KEYS),
-            );
-        }
-        if let Some(reason) = response
-            .get("incomplete_details")
-            .and_then(Value::as_object)
-            .and_then(|details| details.get("reason"))
-        {
-            response_detail.insert(
-                "incomplete_details".into(),
-                json!({"reason": bounded_detail_value(reason)}),
-            );
-        }
-        if !response_detail.is_empty() {
-            detail.insert("response".into(), Value::Object(response_detail));
-        }
-    }
-    if let Some(error) = event.get("error").and_then(Value::as_object) {
-        detail.insert("error".into(), top_level_error_fields(error));
-        error_keys.extend(
-            error
-                .keys()
-                .filter_map(|key| allowlisted_error_key(key).map(str::to_owned))
-                .take(MAX_ERROR_KEYS),
-        );
-    } else if event_type == "error"
-        && let Some(error) = event.as_object()
-    {
-        detail.insert("error".into(), top_level_error_fields(error));
-        error_keys.extend(
-            ["code", "type", "message", "param"]
-                .into_iter()
-                .filter(|key| error.contains_key(*key))
-                .map(str::to_owned),
-        );
-    }
-    if !error_keys.is_empty() {
-        error_keys.sort_unstable();
-        error_keys.dedup();
-        error_keys.truncate(MAX_ERROR_KEYS);
-        detail.insert(
-            "error_keys".into(),
-            Value::Array(error_keys.into_iter().map(Value::String).collect()),
-        );
-    }
-    Value::Object(detail)
-}
-
-fn allowlisted_error_key(key: &str) -> Option<&'static str> {
-    match key {
-        "code" => Some("code"),
-        "type" => Some("type"),
-        "message" => Some("message"),
-        "param" => Some("param"),
-        "incomplete_details" => Some("incomplete_details"),
-        "headers" => Some("headers"),
-        _ => None,
-    }
-}
-
-fn http_failure_detail(body: &Value) -> Value {
-    let mut detail = serde_json::Map::new();
-    if let Some(error) = body.get("error").and_then(Value::as_object) {
-        detail.insert("error".into(), error_fields(error));
-    }
-    Value::Object(detail)
-}
-
-fn error_fields(error: &serde_json::Map<String, Value>) -> Value {
-    let mut fields = serde_json::Map::new();
-    for key in ["code", "type"] {
-        if let Some(value) = error.get(key) {
-            fields.insert(key.into(), bounded_detail_value(value));
-        }
-    }
-    insert_message_metadata(error, &mut fields);
-    if let Some(reason) = error
-        .get("incomplete_details")
-        .and_then(Value::as_object)
-        .and_then(|details| details.get("reason"))
-    {
-        fields.insert(
-            "incomplete_details".into(),
-            json!({"reason": bounded_detail_value(reason)}),
-        );
-    }
-    Value::Object(fields)
-}
-
-fn top_level_error_fields(error: &serde_json::Map<String, Value>) -> Value {
-    let mut fields = serde_json::Map::new();
-    for key in ["code", "type"] {
-        if let Some(value) = error.get(key) {
-            fields.insert(key.into(), bounded_detail_value(value));
-        }
-    }
-    insert_message_metadata(error, &mut fields);
-    Value::Object(fields)
-}
-
-fn bounded_detail_value(value: &Value) -> Value {
-    let Some(value) = value.as_str() else {
-        return Value::String("other".into());
-    };
-    let value = redact_message(value);
-    if (1..=64).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    {
-        Value::String(value)
-    } else {
-        Value::String("other".into())
-    }
-}
-
-fn insert_message_metadata(
-    error: &serde_json::Map<String, Value>,
-    fields: &mut serde_json::Map<String, Value>,
-) {
-    let Some(message) = error.get("message").and_then(Value::as_str) else {
-        return;
-    };
-    let stripped = strip_ansi(message);
-    let guarded = redact_message(&stripped);
-    fields.insert("message_len".into(), json!(stripped.chars().count()));
-    fields.insert("message_class".into(), json!(message_class(&guarded)));
-}
-
-fn message_class(message: &str) -> &'static str {
-    let message = message.to_ascii_lowercase();
-    if message.contains("capacity") || message.contains("overloaded") {
-        "capacity"
-    } else if message.contains("rate limit") || message.contains("try again") {
-        "rate_limit"
-    } else {
-        "other"
-    }
-}
-
-fn strip_ansi(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut clean = String::with_capacity(text.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            0x1b => {
-                index += 1;
-                match bytes.get(index).copied() {
-                    Some(b'[') => {
-                        index += 1;
-                        while let Some(byte) = bytes.get(index).copied() {
-                            index += 1;
-                            if (0x40..=0x7e).contains(&byte) {
-                                break;
-                            }
-                        }
-                    }
-                    Some(b']') => {
-                        index += 1;
-                        while index < bytes.len() {
-                            if bytes[index] == 0x07 {
-                                index += 1;
-                                break;
-                            }
-                            if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
-                                index += 2;
-                                break;
-                            }
-                            index += 1;
-                        }
-                    }
-                    Some(_) => {
-                        index += text[index..].chars().next().map_or(1, char::len_utf8);
-                    }
-                    None => {}
-                }
-            }
-            byte if byte < 0x20 || byte == 0x7f || (0x80..=0x9f).contains(&byte) => {
-                index += 1;
-            }
-            _ => {
-                let character = text[index..].chars().next().expect("valid UTF-8");
-                if !character.is_control() {
-                    clean.push(character);
-                }
-                index += character.len_utf8();
-            }
-        }
-    }
-    clean
-}
-
-fn redact_message(text: &str) -> String {
-    static SECRET: OnceLock<Regex> = OnceLock::new();
-    let secret = SECRET.get_or_init(|| {
-        Regex::new(concat!(
-            r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
-            r"|\b(?:rt|sk|sess|at)[-_][A-Za-z0-9_-]{16,}",
-            r"|(?i:\b(?:basic|bearer)\s+[A-Za-z0-9._~+/=-]{8,})",
-            r"|(?i:\b(?:api[_-]?key|token|secret|credential)\s*[:=]\s*[A-Za-z0-9._~+/=-]{8,})",
-            r"|(?i:\b(?:cookie|set-cookie)\s*:\s*[A-Za-z0-9._~+/=-]+)",
-            r"|[A-Za-z0-9_-]{32,}",
-        ))
-        .expect("valid regex")
-    });
-    let plain = strip_ansi(text);
-    let cleaned = secret.replace_all(&plain, "[redacted]");
-    let mut short: String = cleaned.chars().take(300).collect();
-    if cleaned.chars().count() > 300 {
-        short.push('…');
-    }
-    short
-}
-
-/// Rebuilds the frame so every Codex version retries it after `secs`.
-///
-/// Codex 0.162.0-alpha.8 and later read `error.headers["retry-after"]`. Codex
-/// 0.161.0 ignores advice on `server_is_overloaded` but reads "try again in
-/// N s" from a `rate_limit_exceeded` message, so the code and message change
-/// too. Temporary: SAW-12575 removes this rewrite once lanes run Codex 0.162
-/// stable. Newer Codex reads the header first for that code, so both agree. The
-/// final stop after the budget is the original frame, unchanged. Other lines
-/// keep their order and text.
-fn with_retry_advice(frame: &[u8], mut event: Value, secs: u64) -> Vec<u8> {
-    let Some(error) = event
-        .pointer_mut("/response/error")
-        .and_then(Value::as_object_mut)
-    else {
-        return frame.to_vec();
-    };
-    error.insert("code".into(), Value::String("rate_limit_exceeded".into()));
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("Selected model is at capacity.")
-        .to_owned();
-    error.insert(
-        "message".into(),
-        Value::String(format!("{message} Please try again in {secs}s.")),
-    );
-    let headers = error.entry("headers").or_insert_with(|| json!({}));
-    let Some(headers) = headers.as_object_mut() else {
-        return frame.to_vec();
-    };
-    headers.insert("retry-after".into(), Value::String(secs.to_string()));
-    rebuild_frame(frame, &event)
-}
-
-/// The exhausted stop: the original frame, minus any upstream retry advice,
-/// so Codex stops and the board takes over.
-fn without_retry_advice(frame: Vec<u8>, mut event: Value) -> Vec<u8> {
-    let removed = event
-        .pointer_mut("/response/error/headers")
-        .and_then(Value::as_object_mut)
-        .and_then(|headers| {
-            let names: Vec<String> = headers
-                .keys()
-                .filter(|name| {
-                    ["retry-after", "retry-after-ms", "x-should-retry"]
-                        .iter()
-                        .any(|known| name.eq_ignore_ascii_case(known))
-                })
-                .cloned()
-                .collect();
-            names.iter().for_each(|name| {
-                headers.remove(name);
-            });
-            (!names.is_empty()).then_some(())
-        });
-    match removed {
-        Some(()) => rebuild_frame(&frame, &event),
-        None => frame,
-    }
-}
-
-/// Writes `event` as the frame's data line; other lines keep their order.
-fn rebuild_frame(frame: &[u8], event: &Value) -> Vec<u8> {
-    let text = String::from_utf8_lossy(frame);
-    let mut out = String::with_capacity(frame.len() + 32);
-    let mut wrote_data = false;
-    for line in text.lines() {
-        if line.starts_with("data:") {
-            if !wrote_data {
-                out.push_str("data: ");
-                out.push_str(&event.to_string());
-                out.push('\n');
-                wrote_data = true;
-            }
-        } else if !line.is_empty() {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out.push('\n');
-    out.into_bytes()
-}
-
-fn evidence_error_code(event: &Value) -> Option<&str> {
-    event
-        .pointer("/response/error/code")
-        .or_else(|| event.pointer("/error/code"))
-        .or_else(|| event.pointer("/error/type"))
-        .or_else(|| event.get("code"))
-        .and_then(Value::as_str)
-}
-
-fn retry_headers(headers: &HeaderMap) -> BTreeMap<String, String> {
-    let mut values = BTreeMap::new();
-    for name in ["retry-after", "retry-after-ms", "x-should-retry"] {
-        if let Some(value) =
-            header_str(headers, name).and_then(|value| evidence::retry_header(name, value))
-        {
-            values.insert(name.into(), value);
-        }
-    }
-    values
-}
-
-fn failure_retry_headers(headers: &HeaderMap, event: Option<&Value>) -> BTreeMap<String, String> {
-    let mut values = retry_headers(headers);
-    if let Some(embedded) = event
-        .and_then(|event| event.pointer("/response/error/headers"))
-        .and_then(Value::as_object)
-    {
-        for (name, value) in embedded {
-            let name = name.to_ascii_lowercase();
-            if let Some(value) = value
-                .as_str()
-                .and_then(|value| evidence::retry_header(&name, value))
-            {
-                values.insert(name, value);
-            }
-        }
-    }
-    values
-}
-
-async fn metrics(State(relay): State<Relay>) -> Response {
-    let counts = relay.counts.lock().expect("metric lock");
-    let mut out = String::from("# TYPE codexctl_relay_capacity_events_total counter\n");
-    for ((kind, model, account_class, outcome), count) in counts.iter() {
-        out.push_str(&format!(
-            "codexctl_relay_capacity_events_total{{kind=\"{kind}\",model=\"{model}\",account_class=\"{account_class}\",outcome=\"{outcome}\"}} {count}\n"
-        ));
-    }
-    out.push_str(&relay.evidence.metrics());
-    out.push_str(&relay.outcomes.metrics("codexctl_relay"));
-    out.push_str(
-        &relay
-            .terminal
-            .lock()
-            .expect("terminal receipt lock")
-            .metrics(),
-    );
-    out.push_str(&format!(
-        "# TYPE codexctl_relay_open_streams gauge\ncodexctl_relay_open_streams {}\n",
-        relay.open_streams.load(Ordering::Relaxed),
-    ));
-    out.push_str("# TYPE codexctl_relay_stream_failures_total counter\n");
-    for ((kind, stage, model, account_class), count) in relay
-        .stream_failures
-        .lock()
-        .expect("stream failure metric lock")
-        .iter()
-    {
-        out.push_str(&format!(
-            "codexctl_relay_stream_failures_total{{kind=\"{kind}\",stage=\"{stage}\",model=\"{model}\",account_class=\"{account_class}\"}} {count}\n"
-        ));
-    }
-    out.push_str("# TYPE codexctl_relay_central_dropped_total counter\n");
-    for (reason, count) in relay
-        .central_dropped
-        .lock()
-        .expect("central drop metric lock")
-        .iter()
-    {
-        out.push_str(&format!(
-            "codexctl_relay_central_dropped_total{{reason=\"{reason}\"}} {count}\n"
-        ));
-    }
-    (
-        [(
-            HeaderName::from_static("content-type"),
-            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
-        )],
-        out,
-    )
-        .into_response()
 }
 
 fn capacity_alias(value: &str) -> Option<String> {

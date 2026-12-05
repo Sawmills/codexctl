@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::CommandFactory;
 use clap_complete::{Shell, generate};
 
-use crate::Cli;
+use crate::cli::Cli;
 
 pub fn print_aliases() {
     let mut aliases = Vec::new();
@@ -18,7 +18,7 @@ pub fn print_aliases() {
         }
     }
     #[cfg(feature = "central-prototype")]
-    aliases.extend(codexctl::central::remote::cached_aliases());
+    aliases.extend(crate::central::remote::cached_aliases());
     aliases.sort();
     aliases.dedup();
     for alias in aliases {

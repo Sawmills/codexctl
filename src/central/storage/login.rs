@@ -210,13 +210,38 @@ pub(in crate::central) enum LoginAuthority {
 }
 
 #[derive(Debug)]
-pub(in crate::central) struct LoginAuthorityEnded;
-impl std::fmt::Display for LoginAuthorityEnded {
+pub(in crate::central) enum LoginCreateError {
+    AccountRemoved,
+    AuthorityEnded,
+    ResetInProgress,
+    Other(anyhow::Error),
+}
+impl std::fmt::Display for LoginCreateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("login authority ended")
+        match self {
+            Self::AccountRemoved => super::AccountRemoved.fmt(f),
+            Self::AuthorityEnded => f.write_str("login authority ended"),
+            Self::ResetInProgress => f.write_str("reset_in_progress"),
+            Self::Other(error) => error.fmt(f),
+        }
     }
 }
-impl std::error::Error for LoginAuthorityEnded {}
+impl std::error::Error for LoginCreateError {}
+impl From<anyhow::Error> for LoginCreateError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(error)
+    }
+}
+impl From<tokio_postgres::Error> for LoginCreateError {
+    fn from(error: tokio_postgres::Error) -> Self {
+        Self::Other(error.into())
+    }
+}
+impl From<serde_json::Error> for LoginCreateError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Other(error.into())
+    }
+}
 
 impl LoginAuthority {
     fn parts(&self) -> (&str, Option<&str>) {
@@ -650,7 +675,7 @@ impl CentralStore {
     /// repeating this handoff cannot release a current owner's lease.
     pub async fn confirm_legacy_owners_settled(&self) -> Result<u64> {
         let db = match self {
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => db,
+            Self::Postgres(db) => db,
             Self::File(_) => bail!("legacy lease handoff requires PostgreSQL"),
         };
         bounded_db(async {
@@ -808,36 +833,64 @@ impl CentralStore {
         })
         .await
     }
-    pub(in crate::central) async fn login_create(&self, op: &LoginOperation) -> Result<bool> {
+    pub(in crate::central) async fn login_create(
+        &self,
+        op: &LoginOperation,
+    ) -> std::result::Result<bool, LoginCreateError> {
         let db = self.login_db()?;
         let encrypted = vault::encrypt_bytes(&db.key, &serde_json::to_vec(&op.payload)?)?;
-        let created = bounded_db(async {
+        let created = tokio::time::timeout(DB_TIMEOUT, async {
             let mut connection = db.admission_client().await?;
             let tx = connection.transaction().await?;
             let _timing = identity::lock_admission(&tx).await?;
-            if !authority_live(&tx, &op.user, &op.authority).await? { bail!(LoginAuthorityEnded); }
+            if !authority_live(&tx, &op.user, &op.authority).await? {
+                return Err(LoginCreateError::AuthorityEnded);
+            }
             // Renewal admission must not start native polling for a removed
             // account. Add intentionally has no selected account yet.
             if let Some(account) = op.account_id.as_ref() {
                 if !super::resets::mutation_allowed(&tx, account).await? {
-                    return Err(crate::central::resets::Refusal("reset_in_progress").into());
+                    return Err(LoginCreateError::ResetInProgress);
                 }
-                let row = tx.query_opt(
-                    "SELECT deleted_at IS NOT NULL FROM central_accounts WHERE account_id=$1 AND user_id=$2 FOR SHARE",
-                    &[account, &op.user],
-                ).await?;
+                let row = tx
+                    .query_opt(
+                        "SELECT deleted_at IS NOT NULL FROM central_accounts WHERE account_id=$1 AND user_id=$2 FOR SHARE",
+                        &[account, &op.user],
+                    )
+                    .await?;
                 match row {
-                    Some(row) if row.get::<_, bool>(0) => bail!(super::AccountRemoved),
+                    Some(row) if row.get::<_, bool>(0) => {
+                        return Err(LoginCreateError::AccountRemoved);
+                    }
                     Some(_) => {}
-                    None => bail!("renewal account missing"),
+                    None => return Err(anyhow::anyhow!("renewal account missing").into()),
                 }
             }
-            let created = tx.execute("INSERT INTO central_login_operations(user_id,id,account_id,alias,device_id,phase,holder_id,expires_at,encrypted_payload,kind,browser_session_hash) SELECT $1,$2,$3,$4,$5,'starting',$6,clock_timestamp()+interval '30 seconds',$7,$8,$9 WHERE EXISTS(SELECT 1 FROM central_login_holders WHERE holder_id=$6 AND deleted_at IS NULL AND expires_at>clock_timestamp()) ON CONFLICT DO NOTHING",
-                &[&op.user,&op.id,&op.account_id,&op.alias,&op.authority.parts().0,&op.holder,&encrypted,&op.kind.as_str(),&op.authority.parts().1]).await? == 1;
-            if created { audit_login(&tx, op, "start", "ok:started").await?; }
+            let created = tx
+                .execute(
+                    "INSERT INTO central_login_operations(user_id,id,account_id,alias,device_id,phase,holder_id,expires_at,encrypted_payload,kind,browser_session_hash) SELECT $1,$2,$3,$4,$5,'starting',$6,clock_timestamp()+interval '30 seconds',$7,$8,$9 WHERE EXISTS(SELECT 1 FROM central_login_holders WHERE holder_id=$6 AND deleted_at IS NULL AND expires_at>clock_timestamp()) ON CONFLICT DO NOTHING",
+                    &[
+                        &op.user,
+                        &op.id,
+                        &op.account_id,
+                        &op.alias,
+                        &op.authority.parts().0,
+                        &op.holder,
+                        &encrypted,
+                        &op.kind.as_str(),
+                        &op.authority.parts().1,
+                    ],
+                )
+                .await?
+                == 1;
+            if created {
+                audit_login(&tx, op, "start", "ok:started").await?;
+            }
             tx.commit().await?;
             Ok(created)
-        }).await?;
+        })
+        .await
+        .context("central PostgreSQL operation timed out")??;
         if created {
             log_login_audit(op, "start", "ok:started");
         }

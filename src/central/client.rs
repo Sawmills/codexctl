@@ -1,6 +1,6 @@
 use super::{
+    owner::{TokenRequest, TokenResponse},
     rpc::{RequestHandler, Rpc},
-    server::{TokenRequest, TokenResponse},
     vault,
 };
 use crate::store;

@@ -10,7 +10,10 @@ use serde_json::Value;
 
 const INVENTORY_CONCURRENCY: usize = 8;
 
-pub(super) async fn list(broker: &Broker, headers: &HeaderMap) -> Result<Response, HttpError> {
+pub(super) async fn list(
+    broker: &AccountServer,
+    headers: &HeaderMap,
+) -> Result<Response, HttpError> {
     let device = broker.authorize(headers).await?;
     let central = broker
         .central
@@ -32,7 +35,7 @@ pub(super) async fn list(broker: &Broker, headers: &HeaderMap) -> Result<Respons
                     }
                     .await;
                     if let Err(error) = &result {
-                        log_error("inventory", error, &saved.auth);
+                        log_error("inventory", &format!("{error:#}"), None, &saved.auth);
                     }
                     result
                 }
@@ -79,20 +82,13 @@ async fn credential(
         match require_routing(central, &record, &saved).await {
             Ok(_) => Ok(Some(saved)),
             // A cold or expired observation makes inventory unknown, not failed.
-            Err(error)
-                if matches!(
-                    error.downcast_ref::<Refusal>(),
-                    Some(Refusal("reset_routing_unverified"))
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
+            Err(ResetError::Refusal("reset_routing_unverified")) => Ok(None),
+            Err(error) => Err(anyhow::Error::from(error)),
         }
     }
     .await;
     if let Err(error) = &result {
-        log_error("credential", error, &record.vault);
+        log_error("credential", &format!("{error:#}"), None, &record.vault);
     }
     result
 }
@@ -119,9 +115,12 @@ async fn require_routing(
     central: &CentralStore,
     record: &crate::central::storage::CredentialRecord,
     saved: &vault::Vault,
-) -> Result<String> {
+) -> std::result::Result<String, ResetError> {
     let revision = vault::digest(&serde_json::to_vec(&saved.auth)?);
-    let observed = central.fast_token_read(&record.account_id).await?;
+    let observed = central
+        .fast_token_read(&record.account_id)
+        .await?
+        .active()?;
     let proved = observed
         .as_ref()
         .filter(|read| read.revision == record.revision && read.user_id == record.user_id)
@@ -133,18 +132,15 @@ async fn require_routing(
                 && proof.routing_age < crate::central::fast_path::EVIDENCE_MAX_AGE
         });
     if !proved {
-        return Err(Refusal("reset_routing_unverified").into());
+        return Err(ResetError::Refusal("reset_routing_unverified"));
     }
     Ok(revision)
 }
 
-fn log_error(stage: &'static str, error: &anyhow::Error, secrets: &Value) {
-    let mut detail = format!("{error:#}");
+fn log_error(stage: &'static str, detail: &str, status: Option<u16>, secrets: &Value) {
+    let mut detail = detail.to_owned();
     redact_auth_strings(secrets, &mut detail);
     let detail: String = detail.chars().take(4096).collect();
-    let status = error
-        .downcast_ref::<api::ResetRejected>()
-        .map(|error| error.0.as_u16());
     eprintln!(
         "{}",
         serde_json::json!({"operation":"reset_redemption","stage":stage,"error":detail,"provider_status":status})
@@ -159,7 +155,7 @@ pub(in crate::central) struct ResetView {
 }
 
 pub(in crate::central) async fn view(
-    broker: &Broker,
+    broker: &AccountServer,
     caller: &Caller,
     alias: &str,
 ) -> Result<ResetView, HttpError> {
@@ -205,7 +201,7 @@ pub(in crate::central) async fn view(
 }
 
 pub(in crate::central) async fn apply(
-    broker: &Broker,
+    broker: &AccountServer,
     caller: Caller,
     request: Redemption,
 ) -> Result<api::ConsumeResetResponse, HttpError> {
@@ -227,9 +223,9 @@ pub(in crate::central) async fn apply(
         let mut secrets = Value::Null;
         run(&worker, &caller, &request, &mut secrets)
             .await
-            .map_err(|error| {
-                if let Some(refusal) = error.downcast_ref::<Refusal>() {
-                    let status = match refusal.0 {
+            .map_err(|error| match error {
+                ResetError::Refusal(reason) => {
+                    let status = match reason {
                         "account_not_found" => StatusCode::NOT_FOUND,
                         "reset_authority_ended" => StatusCode::UNAUTHORIZED,
                         "refresh_in_progress"
@@ -239,11 +235,13 @@ pub(in crate::central) async fn apply(
                         | "reset_custody_lost" => StatusCode::SERVICE_UNAVAILABLE,
                         _ => StatusCode::CONFLICT,
                     };
-                    worker.error(status, refusal.0)
-                } else if error.is::<TerminalRejection>() {
+                    worker.error(status, reason)
+                }
+                ResetError::TerminalRejection(_) => {
                     worker.error(StatusCode::UNPROCESSABLE_ENTITY, "reset_rejected")
-                } else {
-                    log_error("shared", &error, &secrets);
+                }
+                ResetError::Other(error) => {
+                    log_error("shared", &format!("{error:#}"), None, &secrets);
                     worker.error(StatusCode::BAD_GATEWAY, "reset_redeem_failed")
                 }
             })
@@ -255,9 +253,11 @@ pub(in crate::central) async fn apply(
 fn receipt(
     response: &api::ConsumeResetResponse,
     replay: bool,
-) -> Result<api::ConsumeResetResponse> {
+) -> std::result::Result<api::ConsumeResetResponse, ResetError> {
     if response.code == api::ConsumeResetCode::Unknown {
-        return Err(TerminalRejection("provider rejected this operation".into()).into());
+        return Err(ResetError::TerminalRejection(
+            "provider rejected this operation".into(),
+        ));
     }
     let mut response = response.clone();
     if replay
@@ -272,20 +272,20 @@ fn receipt(
 }
 
 async fn run(
-    broker: &Broker,
+    broker: &AccountServer,
     caller: &Caller,
     request: &Redemption,
     secrets: &mut Value,
-) -> Result<api::ConsumeResetResponse> {
+) -> std::result::Result<api::ConsumeResetResponse, ResetError> {
     let central = broker
         .central
         .as_ref()
-        .ok_or(Refusal("reset_unavailable"))?;
+        .ok_or(ResetError::Refusal("reset_unavailable"))?;
     central.authorize_reset(caller).await?;
     let record = central
         .load_account_by_alias(&caller.user, &request.alias)
         .await?
-        .ok_or(Refusal("account_not_found"))?;
+        .ok_or(ResetError::Refusal("account_not_found"))?;
     // Replaying a receipt requires live caller authority and account scope, but
     // performs no provider work and must survive saved credential expiry.
     let (_, value) = central
@@ -305,36 +305,36 @@ async fn run(
         .as_ref()
         .map(|owner| owner.try_lock())
         .transpose()
-        .map_err(|_| Refusal("refresh_in_progress"))?;
+        .map_err(|_| ResetError::Refusal("refresh_in_progress"))?;
     if local.as_ref().is_some_and(|owner| owner.import_settling) {
-        return Err(Refusal("refresh_in_progress").into());
+        return Err(ResetError::Refusal("refresh_in_progress"));
     }
     if local.as_ref().is_some_and(|owner| owner.routing_refused) {
-        return Err(Refusal("reset_routing_unverified").into());
+        return Err(ResetError::Refusal("reset_routing_unverified"));
     }
     let custody = central.reset_custody(&record.account_id).await?;
     let current = central
         .load_account_by_alias(&caller.user, &request.alias)
         .await?
-        .ok_or(Refusal("account_not_found"))?;
+        .ok_or(ResetError::Refusal("account_not_found"))?;
     *secrets = current.vault.clone();
     if current.account_id != record.account_id {
-        return Err(Refusal("account_changed").into());
+        return Err(ResetError::Refusal("account_changed"));
     }
     tokio::select! {
         biased;
-        _ = custody.lost() => Err(Refusal("reset_custody_lost").into()),
-        result = execute(broker,central,caller,request,&current) => result,
+        _ = custody.lost() => Err(ResetError::Refusal("reset_custody_lost")),
+        result = execute(broker, central, caller, request, &current) => result,
     }
 }
 
 async fn execute(
-    broker: &Broker,
+    broker: &AccountServer,
     central: &CentralStore,
     caller: &Caller,
     request: &Redemption,
     record: &crate::central::storage::CredentialRecord,
-) -> Result<api::ConsumeResetResponse> {
+) -> std::result::Result<api::ConsumeResetResponse, ResetError> {
     let saved = checked_credential(record, &caller.user)?;
     let auth_revision = require_routing(central, record, &saved).await?;
     let token = vault::token(&saved.auth)?;
@@ -359,7 +359,7 @@ async fn execute(
                 api::fetch_usage_at(&reader.client, &reader.usage_url, token, Some(&workspace))
                     .await?;
             if usage.reset_credits_applicable() <= 0 {
-                return Err(Refusal("nothing_to_reset").into());
+                return Err(ResetError::Refusal("nothing_to_reset"));
             }
             let details = api::fetch_reset_credits_at(
                 &reader.client,
@@ -374,7 +374,7 @@ async fn execute(
                 .iter()
                 .filter(|c| c.is_available() && c.expires_at_timestamp().is_none_or(|at| at > now))
                 .min_by_key(|c| c.expires_at_timestamp().unwrap_or(i64::MAX))
-                .ok_or(Refusal("no_reset_credit"))?;
+                .ok_or(ResetError::Refusal("no_reset_credit"))?;
             journal.pending = Some(Pending {
                 request_id: request.redeem_request_id.clone(),
                 credit_id: credit.id.clone(),
@@ -406,7 +406,7 @@ async fn execute(
             break;
         }
     }
-    let pending = prepared.ok_or(Refusal("reset_busy"))?;
+    let pending = prepared.ok_or(ResetError::Refusal("reset_busy"))?;
     let response = match api::consume_reset_credit_at(
         &reader.client,
         &reader.credits_url,
@@ -418,14 +418,22 @@ async fn execute(
     .await
     {
         Ok(response) => response,
-        Err(error) if error.is::<api::ResetRejected>() => {
-            log_error("provider_rejected", &error, &record.vault);
+        Err(api::ResetConsumeError::Rejected(status)) => {
+            log_error(
+                "provider_rejected",
+                &format!("reset credits API rejected redemption (HTTP {status})"),
+                Some(status.as_u16()),
+                &record.vault,
+            );
             api::ConsumeResetResponse {
                 code: api::ConsumeResetCode::Unknown,
                 windows_reset: 0,
             }
         }
-        Err(error) => return Err(error),
+        Err(api::ResetConsumeError::AuthExpired) => {
+            return Err(anyhow::Error::from(api::AuthExpired).into());
+        }
+        Err(api::ResetConsumeError::Other(error)) => return Err(error.into()),
     };
     for _ in 0..8 {
         let (version, value) = central
@@ -435,11 +443,13 @@ async fn execute(
         if let Some(completed) = journal.completed.get(&request.redeem_request_id) {
             return receipt(completed, true);
         }
-        let current = journal.pending.take().ok_or(Refusal("reset_busy"))?;
-        anyhow::ensure!(
-            current.upstream_id == pending.upstream_id,
-            "reset intent changed"
-        );
+        let current = journal
+            .pending
+            .take()
+            .ok_or(ResetError::Refusal("reset_busy"))?;
+        if current.upstream_id != pending.upstream_id {
+            return Err(anyhow::anyhow!("reset intent changed").into());
+        }
         let audit_key = format!("reset-outcome:{}", current.upstream_id);
         let audit = current.actor.as_deref().map(|actor| ResetAudit {
             actor,
@@ -468,5 +478,5 @@ async fn execute(
             return receipt(&response, false);
         }
     }
-    Err(Refusal("reset_busy").into())
+    Err(ResetError::Refusal("reset_busy"))
 }

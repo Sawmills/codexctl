@@ -51,9 +51,9 @@ pub(in crate::central) fn challenge(bytes: &[u8]) -> Result<Option<String>> {
     Ok(None)
 }
 pub(super) async fn run(
-    broker: &Broker,
+    broker: &AccountServer,
     headers: &HeaderMap,
-    owner: &Arc<Mutex<Owner>>,
+    owner: &Arc<Mutex<RefreshOwner>>,
     record: &mut Record,
     flag: &AtomicBool,
     ready: tokio::sync::oneshot::Sender<Record>,
@@ -212,7 +212,7 @@ pub(super) async fn run(
     Ok(())
 }
 
-async fn fence(broker: &Broker, auth: &Value) -> Result<()> {
+async fn fence(broker: &AccountServer, auth: &Value) -> Result<()> {
     let owners = broker.owners.read().await.clone();
     let mut failure = None;
     for (_, owner) in owners.values() {

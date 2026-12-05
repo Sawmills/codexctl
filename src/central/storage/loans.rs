@@ -1,9 +1,7 @@
 //! Loan grants and their audit log (ADR 0004).
 //!
 //! File mode keeps both in the encrypted `FileState`. PostgreSQL keeps them in
-//! typed columns of `account_loans` and `account_loan_audit`. Dual mode writes
-//! PostgreSQL first and mirrors the authoritative grant to the file; an ended
-//! grant always wins, so a delayed mirror can never reopen a loan.
+//! typed columns of `account_loans` and `account_loan_audit`.
 //!
 //! Every grant, end, and expiry is written together with its audit event.
 //! Retention never deletes a row: it sets `deleted_at`, and reads hide it.
@@ -150,19 +148,6 @@ fn audit_from_row(row: &tokio_postgres::Row) -> Result<AuditEvent> {
     })
 }
 
-fn mirror_failure(store: &CentralStore, stage: &str, error: &anyhow::Error) {
-    if let CentralStore::Dual {
-        mirror_failures, ..
-    } = store
-    {
-        mirror_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    eprintln!(
-        "{}",
-        serde_json::json!({"operation":"central_store_mirror","backend":"file","stage":stage,"reason":error.to_string()})
-    );
-}
-
 impl CentralStore {
     /// End every active grant whose end time has passed, each with its audit
     /// event. Returns the grants this call ended.
@@ -180,18 +165,6 @@ impl CentralStore {
             Self::Postgres(db) => Ok(bounded_db(db.issue_token(grant_id, machine))
                 .await?
                 .is_some()),
-            Self::Dual { file, postgres, .. } => {
-                let issued = bounded_db(postgres.issue_token(grant_id, machine)).await?;
-                // Mirror the committed event as is; the grant may already
-                // show as ended in the file by now.
-                if let Some(at) = issued
-                    && let Err(error) =
-                        file.mirror_audit(&AuditEvent::token_issued(at, grant_id, machine))
-                {
-                    mirror_failure(self, "issue_token", &error);
-                }
-                Ok(issued.is_some())
-            }
         }
     }
 
@@ -202,9 +175,7 @@ impl CentralStore {
             Self::File(file) => Ok(file.read_state()?.loans.values().any(|grant| {
                 grant.account_id == account_id && grant.active(now) && grant.deleted_at.is_none()
             })),
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => {
-                bounded_db(db.has_active_loan(account_id, now)).await
-            }
+            Self::Postgres(db) => bounded_db(db.has_active_loan(account_id, now)).await,
         }
     }
 
@@ -214,9 +185,7 @@ impl CentralStore {
             Self::File(file) => Ok(file.read_state()?.loans.values().any(|grant| {
                 grant.ended_at.is_none() && grant.deleted_at.is_none() && grant.ends_at <= now
             })),
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => {
-                bounded_db(db.has_due_loans(now)).await
-            }
+            Self::Postgres(db) => bounded_db(db.has_due_loans(now)).await,
         }
     }
 
@@ -230,15 +199,6 @@ impl CentralStore {
         match self {
             Self::File(file) => file.expire_loans(account, now),
             Self::Postgres(db) => bounded_db(db.expire_loans(account, now)).await,
-            Self::Dual { file, postgres, .. } => {
-                let expired = bounded_db(postgres.expire_loans(account, now)).await?;
-                for grant in &expired {
-                    if let Err(error) = file.mirror_loan(grant, &AuditEvent::ended(grant)) {
-                        mirror_failure(self, "expire_loans", &error);
-                    }
-                }
-                Ok(expired)
-            }
         }
     }
 
@@ -248,14 +208,6 @@ impl CentralStore {
         match self {
             Self::File(file) => file.create_loan(grant),
             Self::Postgres(db) => bounded_db(db.create_loan(grant)).await,
-            Self::Dual { file, postgres, .. } => {
-                let created = bounded_db(postgres.create_loan(grant)).await?;
-                if created && let Err(error) = file.mirror_loan(grant, &AuditEvent::granted(grant))
-                {
-                    mirror_failure(self, "create_loan", &error);
-                }
-                Ok(created)
-            }
         }
     }
 
@@ -271,22 +223,6 @@ impl CentralStore {
         match self {
             Self::File(file) => file.end_loan(id, at, by, reason),
             Self::Postgres(db) => bounded_db(db.end_loan(id, at, by, reason)).await,
-            Self::Dual { file, postgres, .. } => {
-                let ended = bounded_db(postgres.end_loan(id, at, by, reason)).await?;
-                // A retry after a lost mirror copies the committed end.
-                let mirror = match ended.clone() {
-                    Some(grant) => Some(grant),
-                    None => bounded_db(postgres.load_loan(id))
-                        .await?
-                        .filter(|grant| grant.ended_at.is_some()),
-                };
-                if let Some(grant) = mirror.as_ref()
-                    && let Err(error) = file.mirror_loan(grant, &AuditEvent::ended(grant))
-                {
-                    mirror_failure(self, "end_loan", &error);
-                }
-                Ok(ended)
-            }
         }
     }
 
@@ -299,9 +235,7 @@ impl CentralStore {
                 .get(id)
                 .filter(|grant| grant.deleted_at.is_none())
                 .cloned()),
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => {
-                bounded_db(db.load_loan(id)).await
-            }
+            Self::Postgres(db) => bounded_db(db.load_loan(id)).await,
         }
     }
 
@@ -315,9 +249,7 @@ impl CentralStore {
                 .filter(|grant| grant.involves(user) && grant.deleted_at.is_none())
                 .take(READ_LIMIT)
                 .collect()),
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => {
-                bounded_db(db.loans_for_user(user)).await
-            }
+            Self::Postgres(db) => bounded_db(db.loans_for_user(user)).await,
         }
     }
 
@@ -335,9 +267,7 @@ impl CentralStore {
                         && grant.deleted_at.is_none()
                 })
                 .collect()),
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => {
-                bounded_db(db.active_loans_for_borrower(borrower)).await
-            }
+            Self::Postgres(db) => bounded_db(db.active_loans_for_borrower(borrower)).await,
         }
     }
 
@@ -347,13 +277,6 @@ impl CentralStore {
         match self {
             Self::File(file) => file.append_loan_audit(event),
             Self::Postgres(db) => bounded_db(db.append_loan_audit(event)).await,
-            Self::Dual { file, postgres, .. } => {
-                bounded_db(postgres.append_loan_audit(event)).await?;
-                if let Err(error) = file.append_loan_audit(event) {
-                    mirror_failure(self, "append_loan_audit", &error);
-                }
-                Ok(())
-            }
         }
     }
 
@@ -391,9 +314,7 @@ impl CentralStore {
                 events.truncate(limit);
                 Ok(events)
             }
-            Self::Postgres(db) | Self::Dual { postgres: db, .. } => {
-                bounded_db(db.loan_audit(user, grant_id, before, limit)).await
-            }
+            Self::Postgres(db) => bounded_db(db.loan_audit(user, grant_id, before, limit)).await,
         }
     }
 
@@ -404,13 +325,6 @@ impl CentralStore {
         match self {
             Self::File(file) => file.retire_loans(cutoff, now),
             Self::Postgres(db) => bounded_db(db.retire_loans(cutoff, now)).await,
-            Self::Dual { file, postgres, .. } => {
-                bounded_db(postgres.retire_loans(cutoff, now)).await?;
-                if let Err(error) = file.retire_loans(cutoff, now) {
-                    mirror_failure(self, "retire_loans", &error);
-                }
-                Ok(())
-            }
         }
     }
 }
@@ -455,37 +369,6 @@ impl FileStore {
             state.loans.insert(grant.id.clone(), grant.clone());
             state.loan_audit.push(AuditEvent::granted(grant));
             Ok(true)
-        })
-    }
-
-    /// Copy an authoritative grant and its grant or end event into the file
-    /// mirror. An ended copy is terminal: a delayed active copy never replaces
-    /// it. Each grant has one event of each kind, added once in any order.
-    fn mirror_loan(&self, grant: &Grant, event: &AuditEvent) -> Result<()> {
-        let replaces = |state: &super::FileState| {
-            state
-                .loans
-                .get(&grant.id)
-                .is_none_or(|existing| existing.ended_at.is_none() && existing != grant)
-        };
-        let missing = |state: &super::FileState| {
-            !state
-                .loan_audit
-                .iter()
-                .any(|existing| existing.grant_id == event.grant_id && existing.kind == event.kind)
-        };
-        let current = self.read_state()?;
-        if !replaces(&current) && !missing(&current) {
-            return Ok(());
-        }
-        self.with_lock(|state| {
-            if replaces(state) {
-                state.loans.insert(grant.id.clone(), grant.clone());
-            }
-            if missing(state) {
-                state.loan_audit.push(event.clone());
-            }
-            Ok(())
         })
     }
 
@@ -545,22 +428,6 @@ impl FileStore {
                 state.loan_audit.push(event);
             }
             Ok(active)
-        })
-    }
-
-    /// Copy an event another store already committed, coalesced, with no
-    /// grant-state check.
-    fn mirror_audit(&self, event: &AuditEvent) -> Result<()> {
-        self.with_lock(|state| {
-            if event.coalesce_key.is_none()
-                || !state
-                    .loan_audit
-                    .iter()
-                    .any(|existing| existing.coalesce_key == event.coalesce_key)
-            {
-                state.loan_audit.push(event.clone());
-            }
-            Ok(())
         })
     }
 
