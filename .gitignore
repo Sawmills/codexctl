@@ -2,3 +2,6 @@
 .worktrees/
 __pycache__/
 *.py[cod]
+/demo-video/node_modules
+/demo-video/out
+/demo-video/pnpm-lock.yaml

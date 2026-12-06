@@ -14,6 +14,18 @@ Run multiple Codex accounts across laptops, remote machines, and the Codex deskt
 
 [Install](#install) · [Quick Start](#quick-start) · [Workflows](#workflows) · [How It Works](#how-it-works) · [Commands](#command-reference) · [Docs](#documentation) · [Contributing](#contributing)
 
+<br />
+
+<a href="docs/assets/codexctl-demo.mp4">
+  <img src="docs/assets/codexctl-demo.gif" alt="codexctl animated walkthrough showing fleet usage status, automatic 429 recovery, banked resets, and PostgreSQL HA account server" width="880" />
+</a>
+
+<sub>
+  <a href="docs/assets/codexctl-demo.mp4">Watch 1080p MP4 (25s)</a> ·
+  <a href="docs/assets/social-preview.png">Social preview banner</a> ·
+  <a href="demo-video/">Remotion source</a>
+</sub>
+
 </div>
 
 ---
@@ -300,9 +312,21 @@ Run `codexctl --help` or `codexctl <command> --help` for full usage and flags.
 
 ---
 
-## Contributing
+## Companion Tools
 
-Contributions are welcome. Before opening a pull request, read [GLOSSARY.md](GLOSSARY.md) for domain terms and [CODING_STANDARDS.md](CODING_STANDARDS.md) for code review standards, then verify locally:
+`codexctl` is part of the Sawmills multi-account AI CLI suite:
+
+| Tool                                               | Target Agent               | Shared Architecture                                                           |
+| -------------------------------------------------- | -------------------------- | ----------------------------------------------------------------------------- |
+| **codexctl** (this repo)                           | OpenAI Codex CLI & Desktop | Fleet pace, loopback relay recovery, banked resets, `app-auth`, PostgreSQL HA |
+| [claudectl](https://github.com/Sawmills/claudectl) | Anthropic Claude Code      | Earliest-weekly-reset selector, plain `claude` shim, holds, PostgreSQL HA     |
+| [agyctl](https://github.com/Sawmills/agyctl)       | Google Antigravity (`agy`) | Per-model quota tracking, local proxy failover, resets, IDE & App integration |
+
+---
+
+## Contributing & Security
+
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md), [GLOSSARY.md](GLOSSARY.md), and [CODING_STANDARDS.md](CODING_STANDARDS.md) before opening a pull request, then verify locally:
 
 ```sh
 cargo fmt --all -- --check
@@ -310,7 +334,7 @@ cargo clippy --all-targets
 cargo test --all-targets
 ```
 
-Release history lives in [docs/releases/](docs/releases/).
+Report security issues privately by following [SECURITY.md](SECURITY.md). Release history lives in [docs/releases/](docs/releases/).
 
 ## License
 
