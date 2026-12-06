@@ -1,0 +1,23 @@
+{
+  "name": "codexctl-demo-video",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Programmatic Remotion demo video and GitHub social preview for codexctl",
+  "scripts": {
+    "studio": "remotion studio src/index.ts",
+    "render:mp4": "remotion render src/index.ts CodexctlDemo ../docs/assets/codexctl-demo.mp4 --codec=h264 --crf=18",
+    "render:social": "remotion still src/index.ts SocialPreview ../docs/assets/social-preview.png",
+    "render:all": "pnpm run render:mp4 && pnpm run render:social"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.240",
+    "@remotion/transitions": "^4.0.240",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "remotion": "^4.0.240"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.12",
+    "typescript": "^5.7.2"
+  }
+}
