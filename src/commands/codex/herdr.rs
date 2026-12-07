@@ -1,11 +1,10 @@
 //! HerdR agent state reporting over the local HerdR Unix socket.
 
-use std::io::Write;
 #[cfg(unix)]
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HerdrAgentState {
@@ -71,6 +70,8 @@ impl HerdrAgentReporter {
         {
             use std::os::unix::process::CommandExt;
 
+            use anyhow::Context;
+
             // HerdR reads the foreground process's initial environment. Setting
             // the hint only on the private-PTY child leaves the wrapper invisible.
             let error = std::process::Command::new(
@@ -129,6 +130,9 @@ impl HerdrAgentReporter {
 
         #[cfg(unix)]
         {
+            use std::io::Write;
+            use std::time::Duration;
+
             let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&self.socket_path) else {
                 return;
             };
