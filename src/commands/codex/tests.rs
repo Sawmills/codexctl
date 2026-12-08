@@ -1,5 +1,3 @@
-use crate::state_cap;
-
 use super::herdr::*;
 use super::pty::*;
 use super::screen::*;
@@ -48,8 +46,12 @@ fn session_id_from_resume_args_allows_global_codex_flags() {
     );
 }
 
+// Creating the archive requires the Unix open-file check.
+#[cfg(unix)]
 #[test]
 fn restore_before_codex_resume_restores_archived_session_for_fork_and_exec_fork() {
+    use crate::state_cap;
+
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let sessions = root.join("sessions/2026/10/19");
