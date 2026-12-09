@@ -13,7 +13,7 @@ COPY src ./src
 COPY design/v3/fonts ./design/v3/fonts
 RUN cargo build --release --locked --features central-prototype --bin codexctl-central
 
-FROM node:22-trixie-slim@sha256:b26b04c123d9ff8ab646ceb18b9d75a1173acf64b9a401094b906d27b29338d4
+FROM node:22.24.0-trixie-slim@sha256:1f371bcad69f2b396b3efcb17f9b577b81292947b8f6c5395f4650347065392a
 ARG CODEX_VERSION=0.159.0
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates \

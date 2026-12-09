@@ -1,0 +1,47 @@
+name: Account server Node verification
+
+on:
+  pull_request:
+    branches: [main]
+    paths: [deploy/Dockerfile, .github/workflows/central-node-verify.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Node runtime (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify pinned Node and OpenSSL versions
+        shell: bash
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          NODE_IMAGE=$(awk 'toupper($1) == "FROM" && $2 ~ /^node:/ {print $2}' deploy/Dockerfile)
+          if [[ ! "$NODE_IMAGE" =~ ^node:22\.24\.0-trixie-slim@sha256:[0-9a-f]{64}$ ]]; then
+            echo '::error::Expected one digest-pinned Node 22.24.0 Trixie image in deploy/Dockerfile'
+            exit 1
+          fi
+          test "$(docker version --format '{{.Server.Arch}}')" = "$EXPECTED_ARCH"
+          docker pull "$NODE_IMAGE"
+          docker run --rm --network none "$NODE_IMAGE" sh -ec '
+            v=$(node -v)
+            o=$(node -p process.versions.openssl)
+            echo "node=$v openssl=$o arch=$(uname -m)"
+            test "$v" = "v22.24.0"
+            test "$o" = "3.5.10"
+          '
