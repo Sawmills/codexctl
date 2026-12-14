@@ -843,7 +843,9 @@ codexctl app-auth refresh --mode local-work
 
 For a new pin, add `--mode local-work` to `app-auth enable`. This opt-in compatibility mode writes `auth_mode = "chatgpt"` with an empty refresh token. Only the server holds the refresh token. The desktop app may need a restart after rotation if it keeps the old access token in memory. Check the Work composer after startup and after waking the Mac.
 
-Changing modes uses existing account and billing approvals and requires a successful server check. Refresh and re-enable preserve the current mode while the managed file is present. To revert, run `codexctl app-auth refresh --mode external` and restart the app before downgrading the CLI.
+Changing modes uses existing account and billing approvals and requires a successful server check. If a usage-billed pin lacks approval for the current plan and billing class, refresh refuses the change. Only if you accept those charges, run `codexctl app-auth enable --account <alias> --allow-billing --mode local-work` with the pinned alias, then restart the desktop app.
+
+Refresh and re-enable preserve the current mode while the managed file is present. To revert, run `codexctl app-auth refresh --mode external` and restart the app before downgrading the CLI.
 
 ## Manage Devices and Users
 

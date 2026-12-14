@@ -394,9 +394,6 @@ fn refresh_locked(
         Approval::None
     };
     let token = server_token(&state.connection, &state.alias, approval)?;
-    if current == token.access_token && mode == current_mode {
-        return Ok("token unchanged");
-    }
     // One account is its workspace and its login together: replace the file
     // only with positive proof that the server token is the same login.
     if current != token.access_token
@@ -410,6 +407,9 @@ fn refresh_locked(
     // The fetch took time; the app may have written another login meanwhile.
     if !matches!(file_state(paths, state)?, FileState::Ours {digest, ..} if digest == expected) {
         bail!("~/.codex/auth.json changed during refresh (a new login?); refresh stopped");
+    }
+    if current == token.access_token && mode == current_mode {
+        return Ok("token unchanged");
     }
     let account_id = state.connection.account_id.clone();
     state.written = Some(expected);

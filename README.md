@@ -179,7 +179,8 @@ codexctl app-auth disable
 
 If Local Work reports `executor authentication changed` on an existing pin, use
 `codexctl app-auth refresh --mode local-work` and quit and reopen the desktop app.
-Use `--mode external` to revert. The refresh agent must run a version that supports both modes.
+To revert, run `codexctl app-auth refresh --mode external` and restart the desktop app again.
+The refresh agent must run a version that supports both modes.
 
 See [Pin the Codex Desktop App](docs/central-server.md#pin-the-codex-desktop-app) for allowlist checks and safety rules.
 

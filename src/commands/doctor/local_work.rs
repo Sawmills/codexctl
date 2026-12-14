@@ -80,6 +80,7 @@ fn observation(root: &Path, pid: u32, now: DateTime<Utc>) -> Option<Observation>
 
 #[cfg(target_os = "macos")]
 pub(super) fn check(home: &Path) -> Option<CheckResult> {
+    // macOS ps reports the executable path in comm without exposing argv.
     let output = std::process::Command::new("/bin/ps")
         .args([
             "-U",
