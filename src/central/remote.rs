@@ -1150,6 +1150,11 @@ mod tests {
         let app_auth = serde_json::json!({"auth_mode": "chatgptAuthTokens",
             "tokens": {"access_token": token, "id_token": token, "refresh_token": "", "account_id": "seat"}});
         assert!(!same_seat(&server, &app_auth).unwrap());
+        let mut local_work = app_auth.clone();
+        local_work["auth_mode"] = serde_json::json!("chatgpt");
+        assert!(!same_seat(&server, &local_work).unwrap());
+        local_work["tokens"]["refresh_token"] = serde_json::json!("native");
+        assert!(same_seat(&server, &local_work).unwrap());
         // The same seat with a refresh token is a holder.
         let login = serde_json::json!({"auth_mode": "chatgpt",
             "tokens": {"access_token": token, "refresh_token": "r", "account_id": "seat"}});

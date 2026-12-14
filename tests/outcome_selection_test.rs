@@ -52,6 +52,8 @@ impl Fixture {
             "billingClass":class,"nativeRoutingSupported":true});
         let reads = probes.clone();
         let receipt_home = home.path().to_path_buf();
+        let replacement = home.path().join("replace-on-token-fetch");
+        let desktop_auth = home.path().join(".codex/auth.json");
         let app = Router::new()
             .route(
                 "/v1/me",
@@ -65,6 +67,9 @@ impl Fixture {
                 "/v1/token",
                 post(move || async move {
                     reads.fetch_add(1, Ordering::Relaxed);
+                    if replacement.exists() {
+                        std::fs::rename(replacement, desktop_auth).unwrap();
+                    }
                     Json(token)
                 }),
             )
@@ -144,6 +149,10 @@ impl Fixture {
                 .unwrap(),
             )
             .env("CODEXCTL_ALLOW_INSECURE_LOOPBACK", "1")
+            .env(
+                "CODEXCTL_APP_AUTH_APP_CODEX",
+                self.home.path().join("bin/codex"),
+            )
             .env_remove("CODEX_HOME")
             .env_remove("CODEXCTL_PINNED_ALIAS")
             .env_remove("CODEXCTL_PINNED_CONNECTION")
@@ -305,11 +314,35 @@ fn app_auth_enable_is_a_selection_but_refresh_is_not() {
         *fixture.receipts.lock().unwrap(),
         vec![json!({"billed_selection":"explicit"})]
     );
-    let refreshed = fixture.cli(&["app-auth", "refresh"]);
+    for args in [
+        &["app-auth", "refresh", "--mode", "local-work"][..],
+        &["app-auth", "refresh"],
+        &["app-auth", "refresh", "--mode", "external"],
+    ] {
+        let refreshed = fixture.cli(args);
+        assert!(
+            refreshed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&refreshed.stderr)
+        );
+        assert_eq!(fixture.receipts.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn app_auth_unchanged_token_detects_a_new_login_during_refresh() {
+    let fixture = Fixture::new("rate_limited", false);
+    let enabled = fixture.cli(&["app-auth", "enable", "--account", "paid", "--no-agent"]);
     assert!(
-        refreshed.status.success(),
+        enabled.status.success(),
         "{}",
-        String::from_utf8_lossy(&refreshed.stderr)
+        String::from_utf8_lossy(&enabled.stderr)
     );
-    assert_eq!(fixture.receipts.lock().unwrap().len(), 1);
+    let home = fixture.home.path();
+    let login = br#"{"auth_mode":"chatgpt","tokens":{"access_token":"replacement"}}"#;
+    std::fs::write(home.join("replace-on-token-fetch"), login).unwrap();
+    let refreshed = fixture.cli(&["app-auth", "refresh"]);
+    assert!(!refreshed.status.success());
+    assert!(String::from_utf8_lossy(&refreshed.stderr).contains("changed during refresh"));
+    assert_eq!(std::fs::read(home.join(".codex/auth.json")).unwrap(), login);
 }

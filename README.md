@@ -165,7 +165,7 @@ See [Launching & Recovery](docs/launching.md) for load balancing, 429 and spend-
 
 ### Pin the Codex Desktop App (`app-auth`)
 
-The `codexctl-central` provider keeps refresh tokens off disk, which hides ChatGPT desktop features (apps, Meetings, web search). On macOS, `app-auth` supplies a server account through Codex's built-in `openai` provider using short-lived `chatgptAuthTokens` refreshed by a background launchd agent:
+The `codexctl-central` provider keeps refresh tokens off disk, which hides ChatGPT desktop features (apps, Meetings, web search). On macOS, `app-auth` supplies a server account through Codex's built-in `openai` provider using access tokens updated by a background launchd agent.
 
 ```sh
 codexctl app-auth enable --account work --allow-billing
@@ -176,6 +176,11 @@ codexctl app-auth status
 codexctl whoami          # Shows active app-auth alias, provider, and token lifetime
 codexctl app-auth disable
 ```
+
+If Local Work reports `executor authentication changed` on an existing pin, use
+`codexctl app-auth refresh --mode local-work` and quit and reopen the desktop app.
+To revert, run `codexctl app-auth refresh --mode external` and restart the desktop app again.
+The refresh agent must run a version that supports both modes.
 
 See [Pin the Codex Desktop App](docs/central-server.md#pin-the-codex-desktop-app) for allowlist checks and safety rules.
 
@@ -240,7 +245,7 @@ codexctl state cap --max-bytes 21474836480 --apply
 ```mermaid
 flowchart LR
     CLI["Codex CLI"] -->|"Short-lived token"| CTL["codexctl"]
-    APP["Codex Desktop App (app-auth)"] -->|"chatgptAuthTokens"| CTL
+    APP["Codex Desktop App (app-auth)"] -->|"access token"| CTL
     CTL <-->|"Company SSO + device token"| SRV["Account Server (Encrypted Vault & Single Refresh Owner)"]
     SRV <-->|"Multi-replica state & leases"| PG["PostgreSQL (Optional HA)"]
     CLI <-->|"Direct Responses API (code & tools stay local)"| OAI["OpenAI"]

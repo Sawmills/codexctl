@@ -134,7 +134,14 @@ pub(crate) fn migrate(all: bool, exclusive_owner: bool) -> Result<()> {
 pub(super) fn same_seat(left: &Value, right: &Value) -> Result<bool> {
     // app-auth's desktop file carries a server access token and no refresh
     // token: it owns nothing to migrate, hand off, or retire.
-    if right.get("auth_mode").and_then(Value::as_str) == Some("chatgptAuthTokens")
+    let external = right["auth_mode"] == "chatgptAuthTokens";
+    let local_work = right["auth_mode"] == "chatgpt"
+        && right["tokens"]["refresh_token"] == ""
+        && right["tokens"]["access_token"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+        && right["tokens"]["access_token"] == right["tokens"]["id_token"];
+    if (external || local_work)
         && right
             .pointer("/tokens/refresh_token")
             .and_then(Value::as_str)
