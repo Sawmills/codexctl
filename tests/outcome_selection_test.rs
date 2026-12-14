@@ -144,6 +144,10 @@ impl Fixture {
                 .unwrap(),
             )
             .env("CODEXCTL_ALLOW_INSECURE_LOOPBACK", "1")
+            .env(
+                "CODEXCTL_APP_AUTH_APP_CODEX",
+                self.home.path().join("bin/codex"),
+            )
             .env_remove("CODEX_HOME")
             .env_remove("CODEXCTL_PINNED_ALIAS")
             .env_remove("CODEXCTL_PINNED_CONNECTION")
@@ -305,11 +309,17 @@ fn app_auth_enable_is_a_selection_but_refresh_is_not() {
         *fixture.receipts.lock().unwrap(),
         vec![json!({"billed_selection":"explicit"})]
     );
-    let refreshed = fixture.cli(&["app-auth", "refresh"]);
-    assert!(
-        refreshed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&refreshed.stderr)
-    );
-    assert_eq!(fixture.receipts.lock().unwrap().len(), 1);
+    for args in [
+        &["app-auth", "refresh", "--mode", "local-work"][..],
+        &["app-auth", "refresh"],
+        &["app-auth", "refresh", "--mode", "external"],
+    ] {
+        let refreshed = fixture.cli(args);
+        assert!(
+            refreshed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&refreshed.stderr)
+        );
+        assert_eq!(fixture.receipts.lock().unwrap().len(), 1);
+    }
 }

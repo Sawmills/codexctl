@@ -823,12 +823,27 @@ codexctl app-auth status
 codexctl app-auth disable
 ```
 
-- `enable` writes `~/.codex/auth.json` in Codex's `chatgptAuthTokens` mode: the server's access token, the workspace, and an empty refresh token. Codex never refreshes this mode, so the server stays the only refresh owner. It backs up the login it replaces to `~/.codexctl/app-auth/backup/` and installs the launchd agent `ai.sawmills.codexctl.app-auth`.
-- The agent runs `codexctl app-auth refresh` at load and every 5 minutes. It rewrites the file only when the server token changed, and it never switches accounts: Codex reloads the file after a 401, and a different workspace would be a mismatch. Each rotation costs the app one 401.
+- On first use, `enable` defaults to `--mode external` and writes `~/.codex/auth.json` in Codex's `chatgptAuthTokens` mode with the server's access token, the workspace, and an empty refresh token. Codex never refreshes this mode, so the server stays the only refresh owner. It backs up the login it replaces to `~/.codexctl/app-auth/backup/` and installs the launchd agent `ai.sawmills.codexctl.app-auth`.
+- The agent runs `codexctl app-auth refresh` at load and every 5 minutes. Automatic refresh preserves the mode and rewrites the file only when the server token changes. In external mode Codex reloads the file after a 401.
 - `enable` refuses a usage-billed account without `--allow-billing`, a token without a plan or workspace claim, a token with less than 20 minutes of life, a borrowed account, an active central provider, a keyring or `auto` credential store, and a Codex version outside the tested list unless `--allow-codex-version` is set.
 - `refresh` stops without writing when `auth.json` is missing (the app signed out) or holds another login. `status` shows the reason.
 - While app-auth is enabled, `codexctl use` and account recovery refuse to replace `~/.codex/auth.json`.
 - `disable` removes the agent and the app-auth file. It restores the backed-up login only when the server does not hold that workspace, or with `--restore-login`: a server account's refresh token on disk would be a second refresh owner.
+
+### Recover Local Work on macOS
+
+If the desktop app reports `executor authentication changed`, run `codexctl doctor`.
+With app-auth enabled, the Local Work check uses recent executor events from the running app's logs. It omits the check when no recent evidence is available. A connected executor alone cannot confirm that Send is enabled.
+
+Use the same updated binary for the refresh agent and the CLI. Older binaries treat a Local Work file as a foreign login. On an existing pin, run the following command and then quit and reopen the desktop app.
+
+```sh
+codexctl app-auth refresh --mode local-work
+```
+
+For a new pin, add `--mode local-work` to `app-auth enable`. This opt-in compatibility mode writes `auth_mode = "chatgpt"` with an empty refresh token. Only the server holds the refresh token. The desktop app may need a restart after rotation if it keeps the old access token in memory. Check the Work composer after startup and after waking the Mac.
+
+Changing modes uses existing account and billing approvals and requires a successful server check. Refresh and re-enable preserve the current mode while the managed file is present. To revert, run `codexctl app-auth refresh --mode external` and restart the app before downgrading the CLI.
 
 ## Manage Devices and Users
 

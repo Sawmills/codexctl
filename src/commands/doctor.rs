@@ -1,5 +1,8 @@
 //! Diagnostic health checks (`codexctl doctor [--json]`).
 
+#[cfg(all(feature = "central-prototype", any(target_os = "macos", test)))]
+mod local_work;
+
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::Command;
@@ -40,6 +43,10 @@ pub fn run(json: bool) -> Result<i32> {
     #[cfg(feature = "central-prototype")]
     if let Some(app_auth_check) = check_app_auth() {
         checks.push(app_auth_check);
+        #[cfg(target_os = "macos")]
+        if let Some(work) = local_work::check(&paths.home) {
+            checks.push(work);
+        }
     }
     #[cfg(feature = "central-prototype")]
     if let Some(server_check) = check_account_server() {

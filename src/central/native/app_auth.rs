@@ -1,8 +1,6 @@
-//! Desktop app auth (CODEX-APP-A): `~/.codex/auth.json` in Codex's
-//! `chatgptAuthTokens` mode, written from server tokens with no refresh
-//! token. Codex never refreshes this mode; on a 401 it reloads the file, so
-//! the account server stays the only refresh owner and a launchd agent keeps
-//! the file current.
+//! Desktop app-auth supplies a server access token without a refresh token.
+//! Keep the chosen mode in the digest-verified file so a failed write cannot
+//! change the mode of the next background refresh.
 use super::*;
 
 /// Codex versions whose file-backed `chatgptAuthTokens` mode passed LIVE-A.
@@ -14,7 +12,21 @@ const AGENT_INTERVAL_SECONDS: i64 = 300;
 /// A written token must outlive the next agent run with room for a retry.
 const MIN_LIFETIME_SECONDS: i64 = AGENT_INTERVAL_SECONDS + 900;
 const AUTH_CLAIM: &str = "https://api.openai.com/auth";
-const MODE: &str = "chatgptAuthTokens";
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub enum DesktopMode {
+    #[default]
+    External,
+    LocalWork,
+}
+
+impl DesktopMode {
+    fn auth_mode(self) -> &'static str {
+        match self {
+            Self::External => "chatgptAuthTokens",
+            Self::LocalWork => "chatgpt",
+        }
+    }
+}
 
 #[derive(clap::Subcommand)]
 pub enum AppAuthAction {
@@ -22,6 +34,9 @@ pub enum AppAuthAction {
     Enable {
         #[arg(long)]
         account: String,
+        /// Choose desktop compatibility. Defaults to the current mode or external on first use.
+        #[arg(long, value_enum)]
+        mode: Option<DesktopMode>,
         /// Accept an account the server may bill.
         #[arg(long)]
         allow_billing: bool,
@@ -33,7 +48,11 @@ pub enum AppAuthAction {
         allow_codex_version: bool,
     },
     /// Rewrite the file from the server when its token changed (the agent runs this).
-    Refresh,
+    Refresh {
+        /// Change the pinned account's desktop mode, including when the token is unchanged.
+        #[arg(long, value_enum)]
+        mode: Option<DesktopMode>,
+    },
     /// Show the pinned account and the last refresh result.
     Status,
     /// Remove the agent and the app-auth file.
@@ -48,11 +67,12 @@ pub fn run(action: AppAuthAction) -> Result<()> {
     match action {
         AppAuthAction::Enable {
             account,
+            mode,
             allow_billing,
             no_agent,
             allow_codex_version,
-        } => enable(&account, allow_billing, no_agent, allow_codex_version),
-        AppAuthAction::Refresh => refresh(),
+        } => enable(&account, mode, allow_billing, no_agent, allow_codex_version),
+        AppAuthAction::Refresh { mode } => refresh(mode),
         AppAuthAction::Status => status(),
         AppAuthAction::Disable { restore_login } => disable(restore_login),
     }
@@ -166,6 +186,7 @@ fn record(paths: &Paths, state: &mut State, ok: bool, detail: &str) -> Result<()
 
 fn enable(
     alias: &str,
+    mode: Option<DesktopMode>,
     allow_billing: bool,
     no_agent: bool,
     allow_codex_version: bool,
@@ -174,6 +195,7 @@ fn enable(
     crate::outcomes::with_selection_receipt(&receipt_root, |selection| {
         enable_with_receipt(
             alias,
+            mode,
             allow_billing,
             no_agent,
             allow_codex_version,
@@ -184,6 +206,7 @@ fn enable(
 
 fn enable_with_receipt(
     alias: &str,
+    mode: Option<DesktopMode>,
     allow_billing: bool,
     no_agent: bool,
     allow_codex_version: bool,
@@ -199,7 +222,7 @@ fn enable_with_receipt(
     let _lock = lock(&paths)?;
     let preconditions = || -> Result<()> {
         if paths.state().try_exists()?
-            && file_state(&paths, Some(&read_state(&paths)?))? == FileState::Foreign
+            && file_state(&paths, &read_state(&paths)?)? == FileState::Foreign
         {
             bail!(
                 "~/.codex/auth.json changed since app-auth enable; run codexctl app-auth disable first"
@@ -243,12 +266,13 @@ fn enable_with_receipt(
     // a failed re-enable must still recognize the previous app-auth file.
     // The bytes on disk may be recognized through either digest of the
     // previous state; carry the one that matches them.
-    let previous_written = match &previous {
-        Some(state) if file_state(&paths, Some(state))? == FileState::Ours => {
-            Some(vault::digest(&std::fs::read(paths.auth())?))
-        }
-        Some(state) => state.written.clone(),
-        None => None,
+    let (previous_written, previous_mode) = match &previous {
+        Some(state) => match file_state(&paths, state)? {
+            FileState::Ours { digest, mode, .. } => (Some(digest), mode),
+            FileState::Missing => (state.written.clone(), DesktopMode::default()),
+            FileState::Foreign => bail!("another login replaced the app-auth file"),
+        },
+        None => (None, DesktopMode::default()),
     };
     let backup_account = match previous {
         Some(state) => state.backup_account,
@@ -280,7 +304,13 @@ fn enable_with_receipt(
     };
     // Journal first: if the write below never lands, the marker still exists,
     // so the guards hold and disable can undo what enable began.
-    write_auth(&paths, &mut state, &account_id, &token.access_token)?;
+    write_auth(
+        &paths,
+        &mut state,
+        mode.unwrap_or(previous_mode),
+        &account_id,
+        &token.access_token,
+    )?;
     selection.commit(
         &state.connection.server,
         || {
@@ -312,11 +342,11 @@ fn enable_with_receipt(
     Ok(())
 }
 
-fn refresh() -> Result<()> {
+fn refresh(mode: Option<DesktopMode>) -> Result<()> {
     let paths = Paths::new()?;
     let _lock = lock(&paths)?;
     let mut state = read_state(&paths)?;
-    let result = refresh_locked(&paths, &mut state);
+    let result = refresh_locked(&paths, &mut state, mode);
     match &result {
         Ok(detail) => {
             record(&paths, &mut state, true, detail)?;
@@ -327,16 +357,36 @@ fn refresh() -> Result<()> {
     result.map(|_| ())
 }
 
-fn refresh_locked(paths: &Paths, state: &mut State) -> Result<&'static str> {
-    match file_state(paths, Some(state))? {
+fn refresh_locked(
+    paths: &Paths,
+    state: &mut State,
+    mode: Option<DesktopMode>,
+) -> Result<&'static str> {
+    let (current, current_mode, expected) = match file_state(paths, state)? {
         FileState::Missing => bail!(
             "~/.codex/auth.json is missing (signed out in the app?); refresh stopped; run codexctl app-auth enable again"
         ),
         FileState::Foreign => {
             bail!("~/.codex/auth.json was not written by app-auth (a new login?); refresh stopped")
         }
-        FileState::Ours => {}
+        FileState::Ours {
+            token,
+            mode,
+            digest,
+        } => (token, mode, digest),
+    };
+    // An interrupted re-enable may leave a recognized file from the prior
+    // workspace. It can be removed by disable, but must not be rotated.
+    validate_token_account(&current, &state.connection.account_id)?;
+    if mode.is_some() {
+        if std::env::var_os("CODEX_HOME").is_some() || central_active()? {
+            bail!(
+                "changing desktop mode requires the normal home with the central provider inactive"
+            );
+        }
+        check_codex_config(&paths.codex_home)?;
     }
+    let mode = mode.unwrap_or(current_mode);
     check_codex_version(state.allow_codex_version)?;
     let approval = if state.allow_billing {
         Approval::Exact(&state.approved_plan, &state.approved_class)
@@ -344,24 +394,29 @@ fn refresh_locked(paths: &Paths, state: &mut State) -> Result<&'static str> {
         Approval::None
     };
     let token = server_token(&state.connection, &state.alias, approval)?;
-    let current = current_access_token(paths)?.context("~/.codex/auth.json has no access token")?;
-    if current == token.access_token {
+    if current == token.access_token && mode == current_mode {
         return Ok("token unchanged");
     }
     // One account is its workspace and its login together: replace the file
     // only with positive proof that the server token is the same login.
-    if !api::token_logins(&current).same(&api::token_logins(&token.access_token)) {
+    if current != token.access_token
+        && !api::token_logins(&current).same(&api::token_logins(&token.access_token))
+    {
         bail!(
             "the server token for {} is not provably the login app-auth pinned; refresh stopped; run codexctl app-auth enable again",
             state.alias
         );
     }
     // The fetch took time; the app may have written another login meanwhile.
-    if file_state(paths, Some(state))? != FileState::Ours {
+    if !matches!(file_state(paths, state)?, FileState::Ours {digest, ..} if digest == expected) {
         bail!("~/.codex/auth.json changed during refresh (a new login?); refresh stopped");
     }
     let account_id = state.connection.account_id.clone();
-    write_auth(paths, state, &account_id, &token.access_token)?;
+    state.written = Some(expected);
+    write_auth(paths, state, mode, &account_id, &token.access_token)?;
+    if mode != current_mode {
+        return Ok("desktop mode changed; quit and reopen the desktop app");
+    }
     Ok("token rewritten")
 }
 
@@ -387,22 +442,24 @@ pub fn snapshot() -> Result<Option<AppAuthSnapshot>> {
         return Ok(None);
     }
     let state = read_state(&paths)?;
-    let (file_status, file_is_ours, token_expires_in_minutes) =
-        match file_state(&paths, Some(&state))? {
-            FileState::Ours => match current_access_token(&paths)?.and_then(|t| claims(&t).ok()) {
-                Some(claims) => {
-                    let mins = (claims.exp - now()) / 60;
-                    (
-                        format!("written by app-auth, token expires in {mins} min"),
-                        true,
-                        Some(mins),
-                    )
-                }
-                None => ("written by app-auth".to_owned(), true, None),
-            },
-            FileState::Foreign => ("replaced by another login".to_owned(), false, None),
-            FileState::Missing => ("missing".to_owned(), false, None),
-        };
+    let (file_status, file_is_ours, token_expires_in_minutes) = match file_state(&paths, &state)? {
+        FileState::Ours { token, mode, .. } => match claims(&token).ok() {
+            Some(claims) => {
+                let mins = (claims.exp - now()) / 60;
+                (
+                    format!(
+                        "written by app-auth, token expires in {mins} min (mode {})",
+                        mode.auth_mode()
+                    ),
+                    true,
+                    Some(mins),
+                )
+            }
+            None => ("written by app-auth".to_owned(), true, None),
+        },
+        FileState::Foreign => ("replaced by another login".to_owned(), false, None),
+        FileState::Missing => ("missing".to_owned(), false, None),
+    };
     let agent_installed = agent_path()?.try_exists()?;
     Ok(Some(AppAuthSnapshot {
         alias: state.alias,
@@ -451,8 +508,8 @@ fn disable(restore_login: bool) -> Result<()> {
     let _lock = lock(&paths)?;
     let state = read_state(&paths)?;
     remove_agent()?;
-    match file_state(&paths, Some(&state))? {
-        FileState::Ours => std::fs::remove_file(paths.auth())?,
+    match file_state(&paths, &state)? {
+        FileState::Ours { .. } => std::fs::remove_file(paths.auth())?,
         FileState::Foreign => {
             eprintln!("codexctl: ~/.codex/auth.json holds another login; left in place");
             if paths.backup().try_exists()? {
@@ -495,14 +552,21 @@ fn disable(restore_login: bool) -> Result<()> {
 
 #[derive(PartialEq)]
 enum FileState {
-    Ours,
+    Ours {
+        mode: DesktopMode,
+        token: String,
+        digest: String,
+    },
     Foreign,
     Missing,
 }
 
-/// Whether `~/.codex/auth.json` is the exact file app-auth last wrote for
-/// `state`; with no state, any file in app-auth's mode counts.
-fn file_state(paths: &Paths, state: Option<&State>) -> Result<FileState> {
+/// Only the journal proves ownership. In particular, a regular ChatGPT
+/// login must never become ours merely by sharing a mode or workspace.
+fn file_state(paths: &Paths, state: &State) -> Result<FileState> {
+    if paths.auth().is_symlink() {
+        return Ok(FileState::Foreign);
+    }
     let bytes = match std::fs::read(paths.auth()) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -510,30 +574,32 @@ fn file_state(paths: &Paths, state: Option<&State>) -> Result<FileState> {
         }
         Err(error) => return Err(error.into()),
     };
-    let Ok(document) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let digest = vault::digest(&bytes);
+    if ![&state.written, &state.pending]
+        .into_iter()
+        .any(|d| d.as_deref() == Some(&digest))
+    {
         return Ok(FileState::Foreign);
+    }
+    let document: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let mode = match document["auth_mode"].as_str() {
+        Some("chatgptAuthTokens") => DesktopMode::External,
+        Some("chatgpt") => DesktopMode::LocalWork,
+        _ => return Ok(FileState::Foreign),
     };
-    let ours = document["auth_mode"] == MODE
-        // The digest alone proves app-auth wrote these bytes. It must not also
-        // require the pinned workspace: an interrupted re-enable to another
-        // account leaves the previous account's file under the new pin.
-        && state.is_none_or(|state| {
-            [&state.written, &state.pending]
-                .into_iter()
-                .any(|digest| digest.as_deref() == Some(vault::digest(&bytes).as_str()))
-        });
-    Ok(if ours {
-        FileState::Ours
-    } else {
-        FileState::Foreign
-    })
-}
-
-fn current_access_token(paths: &Paths) -> Result<Option<String>> {
-    let document: serde_json::Value = serde_json::from_slice(&std::fs::read(paths.auth())?)?;
-    Ok(document["tokens"]["access_token"]
+    let tokens = &document["tokens"];
+    if tokens["refresh_token"] != "" || tokens["id_token"] != tokens["access_token"] {
+        return Ok(FileState::Foreign);
+    }
+    let token = tokens["access_token"]
         .as_str()
-        .map(str::to_owned))
+        .context("app-auth file has no access token")?
+        .to_owned();
+    Ok(FileState::Ours {
+        mode,
+        token,
+        digest,
+    })
 }
 
 fn check_codex_config(codex_home: &Path) -> Result<()> {
@@ -705,12 +771,11 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Codex's file shape for externally managed ChatGPT tokens
-/// (`AuthDotJson::from_external_access_token`): the access token also
-/// stands in for the ID token, and the refresh token is empty.
-fn auth_document(account_id: &str, access_token: &str) -> serde_json::Value {
+/// Both modes use the external token payload. Local Work changes only
+/// the mode discriminator. Never provision a second refresh credential.
+fn auth_document(mode: DesktopMode, account_id: &str, access_token: &str) -> serde_json::Value {
     serde_json::json!({
-        "auth_mode": MODE,
+        "auth_mode": mode.auth_mode(),
         "OPENAI_API_KEY": null,
         "tokens": {
             "id_token": access_token,
@@ -726,10 +791,11 @@ fn auth_document(account_id: &str, access_token: &str) -> serde_json::Value {
 fn write_auth(
     paths: &Paths,
     state: &mut State,
+    mode: DesktopMode,
     account_id: &str,
     access_token: &str,
 ) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(&auth_document(account_id, access_token))?;
+    let bytes = serde_json::to_vec_pretty(&auth_document(mode, account_id, access_token))?;
     let digest = vault::digest(&bytes);
     // Journal the digest before the write, so a crash on either side of it
     // leaves a file app-auth still recognizes.
@@ -926,26 +992,49 @@ mod tests {
             codex_home: dir.path().join(".codex"),
         };
         let mut state = test_state();
-        write_auth(&paths, &mut state, "seat", &jwt("amir")).unwrap();
+        write_auth(
+            &paths,
+            &mut state,
+            DesktopMode::External,
+            "seat",
+            &jwt("amir"),
+        )
+        .unwrap();
         assert!(state.pending.is_none() && state.written.is_some());
-        assert!(file_state(&paths, Some(&state)).unwrap() == FileState::Ours);
+        assert!(matches!(
+            file_state(&paths, &state).unwrap(),
+            FileState::Ours { .. }
+        ));
         // A crash after the journal but before the confirmation: the new
         // file matches the pending digest.
         let bytes = std::fs::read(paths.auth()).unwrap();
         state.pending = Some(vault::digest(&bytes));
         state.written = Some("old".into());
-        assert!(file_state(&paths, Some(&state)).unwrap() == FileState::Ours);
+        assert!(matches!(
+            file_state(&paths, &state).unwrap(),
+            FileState::Ours { .. }
+        ));
         // An interrupted re-enable to another account: the previous file is
         // still app-auth's own under the new pin.
         let mut moved = test_state();
         moved.connection.account_id = "other-seat".into();
         moved.written = Some(vault::digest(&bytes));
-        assert!(file_state(&paths, Some(&moved)).unwrap() == FileState::Ours);
+        assert!(matches!(
+            file_state(&paths, &moved).unwrap(),
+            FileState::Ours { .. }
+        ));
+        assert!(
+            refresh_locked(&paths, &mut moved, Some(DesktopMode::LocalWork))
+                .unwrap_err()
+                .to_string()
+                .contains("workspace")
+        );
+        assert_eq!(std::fs::read(paths.auth()).unwrap(), bytes);
         // Same mode and workspace, other bytes: another login.
         let mut other: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         other["tokens"]["refresh_token"] = "user".into();
         std::fs::write(paths.auth(), serde_json::to_vec(&other).unwrap()).unwrap();
-        assert!(file_state(&paths, Some(&state)).unwrap() == FileState::Foreign);
+        assert!(file_state(&paths, &state).unwrap() == FileState::Foreign);
     }
 
     #[test]
@@ -957,7 +1046,7 @@ mod tests {
 
     #[test]
     fn auth_document_is_codex_external_tokens_mode() {
-        let document = auth_document("seat", "a.b.c");
+        let document = auth_document(DesktopMode::External, "seat", "a.b.c");
         assert_eq!(document["auth_mode"], "chatgptAuthTokens");
         assert_eq!(document["tokens"]["refresh_token"], "");
         assert_eq!(document["tokens"]["id_token"], "a.b.c");

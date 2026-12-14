@@ -369,6 +369,95 @@ fn app_auth_enable_writes_an_external_tokens_file_without_a_refresh_token() {
 }
 
 #[test]
+fn app_auth_local_work_survives_refresh_rotation_and_rollback() {
+    let server = Server::start();
+    import_auth(
+        &server,
+        "team",
+        app_auth_token(
+            "team-seat",
+            Some("team"),
+            chrono::Utc::now().timestamp() as u64 + 1800,
+        ),
+    );
+    let home = app_auth_home(&server, "0.161.0");
+    let home = home.path();
+    let enable = [
+        "enable",
+        "--account",
+        "team",
+        "--allow-billing",
+        "--no-agent",
+    ];
+    ok(&app_auth_cli(home, &enable));
+    let original = read_auth(home);
+    ok(&app_auth_cli(home, &["refresh", "--mode", "local-work"]));
+    let local = read_auth(home);
+    assert_eq!(local["auth_mode"], "chatgpt");
+    assert_eq!(local["tokens"], original["tokens"]);
+    assert_eq!(local["tokens"]["refresh_token"], "");
+    ok(&app_auth_cli(home, &["refresh"]));
+    assert_eq!(read_auth(home), local);
+    ok(&app_auth_cli(home, &enable));
+    assert_eq!(read_auth(home)["auth_mode"], "chatgpt");
+
+    let first: Value = server.token(&server.amir, "team", None).json().unwrap();
+    server.advance_rotation_clock();
+    let next: Value = server
+        .token(&server.amir, "team", first["revision"].as_str())
+        .json()
+        .unwrap();
+    assert_ne!(next["accessToken"], local["tokens"]["access_token"]);
+    ok(&app_auth_cli(home, &["refresh"]));
+    let rotated = read_auth(home);
+    assert_eq!(rotated["auth_mode"], "chatgpt");
+    assert_eq!(rotated["tokens"]["access_token"], next["accessToken"]);
+    assert_eq!(rotated["tokens"]["refresh_token"], "");
+    ok(&app_auth_cli(home, &["refresh", "--mode", "external"]));
+    assert_eq!(read_auth(home)["auth_mode"], "chatgptAuthTokens");
+    ok(&app_auth_cli(home, &["disable"]));
+    assert!(!home.join(".codex/auth.json").exists());
+}
+
+#[test]
+fn app_auth_local_work_never_replaces_a_native_login() {
+    let server = Server::start();
+    import_auth(
+        &server,
+        "team",
+        app_auth_token("team-seat", Some("team"), FAR),
+    );
+    let home = app_auth_home(&server, "0.161.0");
+    let home = home.path();
+    ok(&app_auth_cli(
+        home,
+        &[
+            "enable",
+            "--mode",
+            "local-work",
+            "--account",
+            "team",
+            "--allow-billing",
+            "--no-agent",
+        ],
+    ));
+    let mut native = read_auth(home);
+    assert_eq!(native["auth_mode"], "chatgpt");
+    native["tokens"]["refresh_token"] = json!("native");
+    std::fs::write(
+        home.join(".codex/auth.json"),
+        serde_json::to_vec(&native).unwrap(),
+    )
+    .unwrap();
+    refused(
+        &app_auth_cli(home, &["refresh", "--mode", "external"]),
+        "not written by app-auth",
+    );
+    ok(&app_auth_cli(home, &["disable"]));
+    assert_eq!(read_auth(home), native);
+}
+
+#[test]
 fn app_auth_refuses_a_billing_account_without_allow_billing() {
     let server = Server::start();
     import_auth(
