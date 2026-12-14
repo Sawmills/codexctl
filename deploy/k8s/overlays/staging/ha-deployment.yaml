@@ -97,7 +97,7 @@ spec:
             - { name: projected, mountPath: /projected, readOnly: true }
             - { name: keys, mountPath: /keys }
         - name: initialize
-          image: 767398060436.dkr.ecr.us-east-1.amazonaws.com/codexctl-central@sha256:12f13fab0d5b424dc53d10eaf1548fe81405459d38f3d62b3142a6641a50515a
+          image: 767398060436.dkr.ecr.us-east-1.amazonaws.com/codexctl-central@sha256:524cf8d6ef12e3f174b43f6e8bf2f7c0e2efa1fcc210d9785ac4dca7cbee1edb
           imagePullPolicy: Always
           command: [sh, -ec]
           args:
@@ -139,7 +139,7 @@ spec:
             limits: { cpu: "1", memory: 256Mi }
       containers:
         - name: broker
-          image: 767398060436.dkr.ecr.us-east-1.amazonaws.com/codexctl-central@sha256:12f13fab0d5b424dc53d10eaf1548fe81405459d38f3d62b3142a6641a50515a
+          image: 767398060436.dkr.ecr.us-east-1.amazonaws.com/codexctl-central@sha256:524cf8d6ef12e3f174b43f6e8bf2f7c0e2efa1fcc210d9785ac4dca7cbee1edb
           imagePullPolicy: Always
           command: [sh, -ec]
           args:

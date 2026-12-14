@@ -18,7 +18,7 @@ resources:
 images:
   - name: codexctl-central
     newName: 767398060436.dkr.ecr.us-east-1.amazonaws.com/codexctl-central
-    digest: sha256:12f13fab0d5b424dc53d10eaf1548fe81405459d38f3d62b3142a6641a50515a
+    digest: sha256:524cf8d6ef12e3f174b43f6e8bf2f7c0e2efa1fcc210d9785ac4dca7cbee1edb
 patches:
   - path: writer-stop-patch.yaml
     target:
