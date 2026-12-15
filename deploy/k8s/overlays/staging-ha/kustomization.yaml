@@ -16,4 +16,4 @@ resources:
 images:
   - name: codexctl-central
     newName: 767398060436.dkr.ecr.us-east-1.amazonaws.com/codexctl-central
-    digest: sha256:524cf8d6ef12e3f174b43f6e8bf2f7c0e2efa1fcc210d9785ac4dca7cbee1edb
+    digest: sha256:d6a004d051e836245541fc128490c60125cca3d47f7a95f43c025d372770710c
