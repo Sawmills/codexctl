@@ -24,7 +24,7 @@ jobs:
   warm:
     name: Warm ${{ matrix.label }}
     if: github.repository == 'Sawmills/codexctl' && github.ref == 'refs/heads/main'
-    runs-on: ${{ fromJSON('{"ubuntu-latest":"namespace-profile-sawmills-runner","ubuntu-22.04-arm":"namespace-profile-sawmills-runner-arm64"}')[matrix.os] || matrix.os }}
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-24.04","ubuntu-22.04-arm":"ubuntu-24.04-arm"}')[matrix.os] || matrix.os }}
     container: ${{ matrix.container || '' }}
     defaults:
       run:
