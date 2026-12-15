@@ -43,7 +43,7 @@ jobs:
 
   clippy:
     name: Clippy
-    runs-on: namespace-profile-sawmills-runner
+    runs-on: ubuntu-24.04
     env:
       CARGO_INCREMENTAL: "0"
     steps:
@@ -63,7 +63,7 @@ jobs:
   check-shards:
     name: Check (${{ matrix.shard }}/6)
     # trunk-ignore(actionlint/runner-label): Existing Namespace profile
-    runs-on: namespace-profile-sawmills-runner
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -109,7 +109,7 @@ jobs:
 
   build-release:
     name: Build (release)
-    runs-on: namespace-profile-sawmills-runner
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -126,7 +126,7 @@ jobs:
 
   check-local:
     name: Check (no-default-features)
-    runs-on: namespace-profile-sawmills-runner
+    runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: -Dwarnings -C link-arg=-fuse-ld=mold
       CARGO_INCREMENTAL: "0"
@@ -171,7 +171,7 @@ jobs:
     name: Dependency Audit
     if: github.event_name != 'pull_request' && github.event_name != 'merge_group'
     # trunk-ignore(actionlint/runner-label): Existing Namespace profile
-    runs-on: namespace-profile-sawmills-runner
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       checks: write
@@ -186,7 +186,7 @@ jobs:
 
   trunk:
     name: Trunk Check
-    runs-on: namespace-profile-sawmills-runner
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

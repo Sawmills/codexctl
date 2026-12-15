@@ -21,7 +21,7 @@ jobs:
   setup:
     name: Resolve tag
     # trunk-ignore(actionlint/runner-label): Existing Namespace profile
-    runs-on: namespace-profile-sawmills-runner
+    runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
@@ -77,7 +77,7 @@ jobs:
     name: Build ${{ matrix.label }}
     needs: setup
     # trunk-ignore(actionlint/runner-label): Existing Namespace profile
-    runs-on: ${{ fromJSON('{"ubuntu-latest":"namespace-profile-sawmills-runner","ubuntu-22.04-arm":"namespace-profile-sawmills-runner-arm64"}')[matrix.os] || matrix.os }}
+    runs-on: ${{ fromJSON('{"ubuntu-latest":"ubuntu-24.04","ubuntu-22.04-arm":"ubuntu-24.04-arm"}')[matrix.os] || matrix.os }}
     container: ${{ matrix.container || '' }}
     defaults:
       run:
@@ -164,7 +164,7 @@ jobs:
     name: Publish release
     needs: [setup, build]
     # trunk-ignore(actionlint/runner-label): Existing Namespace profile
-    runs-on: namespace-profile-sawmills-runner
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     outputs:
@@ -226,7 +226,7 @@ jobs:
     name: Update Homebrew tap
     needs: [setup, release]
     # trunk-ignore(actionlint/runner-label): Existing Namespace profile
-    runs-on: namespace-profile-sawmills-runner
+    runs-on: ubuntu-24.04
     steps:
       - id: token
         name: Create token
